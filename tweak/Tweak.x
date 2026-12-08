@@ -1,0 +1,911 @@
+// hooks for the iOS 6 sign-in paths
+// default is trace only: logs what happens, changes nothing until enabled + traceOnly off.
+#import <objc/runtime.h>
+#import <mach-o/dyld.h>
+#import <dlfcn.h>
+#import <fcntl.h>
+#import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
+#import "RootG2.h"
+#import "AIFCore.h"
+
+@interface AARequest : NSObject
+- (id)urlRequest;
+@end
+@interface AAAuthenticateRequest : AARequest
+@end
+@interface AASetupAssistantDelegateTokenFetchRequest : AARequest
+@end
+@interface AASetupAssistantSetupDelegatesRequest : AARequest
+@end
+@interface AAResponse : NSObject
+@end
+@interface AARequester : NSObject
+@end
+@interface IMDAppleIDRegistrationCenter : NSObject
+@end
+@interface FTProfileAuthenticationMessage : NSObject
+- (id)messageBody;
+@end
+@interface GKClientProxy : NSObject
+@end
+@interface AuthenticateAttemptOperation : NSObject
+- (id)requestProperties;
+- (BOOL)_shouldUseHeadlessRequest;
+- (BOOL)_sendAuthenticateRequest:(NSError **)error;
+- (void)operation:(id)op willSendRequest:(id)req;
+- (id)operation:(id)op processData:(id)data error:(NSError **)error;
+- (id)signInResponse;
+@end
+// itunesstored: what the user typed in the sign-in prompt
+@interface SignInResponse : NSObject
+- (NSString *)password;
+- (void)setPassword:(NSString *)password;
+@end
+// in itunesstored itself (not the framework): the device's own FairPlay SAP session
+@interface ISFairPlaySAPSession : NSObject
+- (id)exchangeData:(id)data error:(NSError **)error;
+- (BOOL)isComplete;
+- (id)signatureStringForData:(id)data error:(NSError **)error;
+@end
+@interface SetupFairPlaySAPSessionOperation : NSObject
+- (id)initWithAuthenticationContext:(id)ctx;
+- (void)run;
+- (ISFairPlaySAPSession *)SAPSession;
+- (BOOL)usedCachedSession;
+@end
+@interface SSMutableAuthenticationContext : NSObject
+@end
+@interface ISCertificate : NSObject
+- (BOOL)isValid;
+- (void)setCertificateData:(id)data;
+@end
+@interface ISLoadURLBagOperation : NSObject
+@end
+@interface ISDevice : NSObject
+- (BOOL)checkCapabilities:(id)caps withMismatches:(void *)mismatches;
+@end
+
+// the 9.3 sdk puts NSMutableURLRequest in CFNetwork, on iOS 6 it lives in Foundation -> look it up by name
+static id g_prefsBool(NSString *k, id def) {
+    id v = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/" AIF_DOMAIN ".plist"][k];
+    return v ?: def;
+}
+
+static Class MReq(void) {
+    static Class c;
+    if (!c) c = NSClassFromString(@"NSMutableURLRequest");
+    return c;
+}
+
+static BOOL active(NSString *svc) {
+    return AIFEnabled() && !AIFTraceOnly() && AIFServiceOn(svc);
+}
+
+static BOOL appleHost(NSURL *u) {
+    NSString *h = u.host.lowercaseString;
+    return [h hasSuffix:@".apple.com"] || [h hasSuffix:@".icloud.com"];
+}
+
+// without a PET the plain password must never reach apple: it is refused anyway and every refusal
+// counts towards locking the apple id. so the request goes nowhere and ios shows a network error.
+static void deadEnd(NSMutableURLRequest *m, NSString *why) {
+    AIFLog(@"no pet (%@): request not sent to apple", why);
+    m.URL = [NSURL URLWithString:@"http://127.0.0.1:9/appleidfix-no-pet"];
+    m.HTTPBody = nil;
+    [m setValue:nil forHTTPHeaderField:@"Authorization"];
+}
+
+// --- iCloud / Apple ID (Preferences, Setup, accountsd) ---
+%group AA
+
+%hook AARequest
+- (id)urlRequest {
+    id r = %orig;
+    if (![r isKindOfClass:MReq()]) return r;
+    NSMutableURLRequest *m = r;
+    AIFLog(@"AA %@ -> %@", NSStringFromClass([self class]), m.URL.path);
+    BOOL isLoginOrCreate = [m.URL.path rangeOfString:@"login_or_create_account"].location != NSNotFound;
+    // experiment: skip anisette on login_or_create_account (pref), it may 500 on the extra headers
+    // login_or_create_account 500s when it carries the GSA anisette headers; it only needs the
+    // credential (PET via the authenticate step). default on, pref can turn it off.
+    BOOL skipAnisetteHere = isLoginOrCreate &&
+        [g_prefsBool(@"skipAnisetteOnLoginCreate", @YES) boolValue];
+    // configurations/init needs no credential. with the windows client-info apple hands back a
+    // windows config without the iosbuddy loginDelegates url, and the token fetch then posts to "/"
+    BOOL isConfig = [m.URL.path hasPrefix:@"/configurations"];
+    if (active(@"icloud") && appleHost(m.URL) && ![NSThread isMainThread] && !skipAnisetteHere && !isConfig) AIFDecorate(m);
+    if (isLoginOrCreate || [m.URL.path rangeOfString:@"createDelegateAccounts"].location != NSNotFound) {
+        NSArray *hk = [[m allHTTPHeaderFields] allKeys];
+        AIFLog(@"   req headers: %@", [[hk sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]);
+        id body = m.HTTPBody ? [NSPropertyListSerialization propertyListWithData:m.HTTPBody options:0 format:NULL error:NULL] : nil;
+        if ([body isKindOfClass:[NSDictionary class]])
+            AIFLog(@"   req body keys: %@", [[body allKeys] componentsJoinedByString:@","]);
+    }
+    return m;
+}
+%end
+
+%hook AAAuthenticateRequest
+- (id)urlRequest {
+    NSMutableURLRequest *m = %orig;
+    NSString *u = nil, *p = nil;
+    if (![m isKindOfClass:MReq()]) return m;
+    if (AIFParseBasic([m valueForHTTPHeaderField:@"Authorization"], &u, &p)) {
+        AIFLog(@"authenticate: password auth for %@", u);
+        if (active(@"icloud")) {
+            NSString *pet = AIFPetFor(u, p);
+            if (pet) [m setValue:AIFMakeBasic(u, pet) forHTTPHeaderField:@"Authorization"];
+            else deadEnd(m, @"authenticate");
+        }
+    }
+    return m;
+}
+%end
+
+// loginDelegates (iOS 6) and createDelegateAccounts (iOS 5 + 6) carry the password in the plist body
+static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
+    if (![m isKindOfClass:MReq()] || !m.HTTPBody) return;
+    NSMutableDictionary *d = [NSPropertyListSerialization propertyListWithData:m.HTTPBody
+        options:NSPropertyListMutableContainers format:NULL error:NULL];
+    if (![d isKindOfClass:[NSMutableDictionary class]]) return;
+    NSString *u = d[@"apple-id"], *p = d[@"password"];
+    AIFLog(@"%@ for %@, delegates %@", what, u, [d[@"delegates"] allKeys]);
+    // field names + kind only, never values (password may be a token here)
+    NSMutableArray *kinds = [NSMutableArray array];
+    for (NSString *k in d) [kinds addObject:[NSString stringWithFormat:@"%@:%@%lu", k, NSStringFromClass([d[k] class]),
+        (unsigned long)([d[k] respondsToSelector:@selector(length)] ? [d[k] length] : 0)]];
+    AIFLog(@"   req fields %@", [kinds componentsJoinedByString:@" "]);
+    if (!active(@"icloud") || !u || !p) return;
+    NSString *pet = AIFPetFor(u, p);
+    if (!pet) { deadEnd(m, what); return; }
+    d[@"password"] = pet;
+    m.HTTPBody = [NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+}
+
+%hook AASetupAssistantDelegateTokenFetchRequest
+- (id)urlRequest {
+    NSMutableURLRequest *m = %orig;
+    swapBodyPassword(m, @"loginDelegates");
+    return m;
+}
+%end
+
+// response logging: http status, field names and status messages only, never values of tokens
+%hook AARequester
+- (void)connection:(NSURLConnection *)c didReceiveResponse:(NSURLResponse *)r {
+    NSInteger code = [r respondsToSelector:@selector(statusCode)] ? [(NSHTTPURLResponse *)r statusCode] : -1;
+    AIFLog(@"<- %ld %@", (long)code, r.URL.path);
+    %orig;
+}
+- (void)connection:(NSURLConnection *)c didFailWithError:(NSError *)e {
+    AIFLog(@"<- failed %@: %@", c.originalRequest.URL.path, e);
+    %orig;
+}
+%end
+
+%hook AAResponse
+- (id)initWithHTTPResponse:(id)resp data:(NSData *)data bodyIsPlist:(BOOL)plist {
+    id r = %orig;
+    if (plist && data.length) {
+        id d = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:NULL];
+        if ([d isKindOfClass:[NSDictionary class]]) {
+            NSMutableArray *msgs = [NSMutableArray array];
+            for (NSString *k in @[@"status", @"status-message", @"statusMessage", @"error", @"title", @"message"])
+                if (d[k]) [msgs addObject:[NSString stringWithFormat:@"%@=%@", k, d[k]]];
+            AIFLog(@"   body keys %@ %@", [[d allKeys] componentsJoinedByString:@","], [msgs componentsJoinedByString:@" "]);
+        }
+    } else {
+        AIFLog(@"   body %lu bytes (plist %d)", (unsigned long)data.length, plist);
+    }
+    return r;
+}
+%end
+
+%hook AASetupAssistantSetupDelegatesRequest
+- (id)urlRequest {
+    NSMutableURLRequest *m = %orig;
+    swapBodyPassword(m, @"createDelegateAccounts");
+    return m;
+}
+%end
+
+%end
+
+// --- iMessage / FaceTime registration (imagent) ---
+%group IDS
+
+%hook IMDAppleIDRegistrationCenter
+- (void)__reallySendAuthentication:(id)reg password:(id)pw {
+    NSString *email = [reg respondsToSelector:@selector(email)] ? [reg performSelector:@selector(email)] : nil;
+    AIFLog(@"ids auth for %@ (has password %d)", email, [pw length] > 0);
+    if (!active(@"ids") || ![pw length] || !email) {
+        %orig;
+        return;
+    }
+    // gsa can wait for a 2fa code, so do it off the imagent main thread
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        NSString *pet = AIFPetFor(email, pw);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!pet) { AIFLog(@"no pet (ids): not sending the password to apple"); return; }
+            %orig(reg, pet);
+        });
+    });
+}
+%end
+
+%hook FTProfileAuthenticationMessage
+- (id)messageBody {
+    id b = %orig;
+    AIFLog(@"vc-profile-authenticate body keys %@", [b isKindOfClass:[NSDictionary class]] ? [b allKeys] : nil);
+    return b;
+}
+%end
+
+%end
+
+// --- Game Center (gamed) ---
+%group GK
+
+%hook GKClientProxy
+- (void)_authenticateUsername:(id)user password:(id)pw validateOnly:(BOOL)validate handler:(id)handler {
+    AIFLog(@"gk-authenticate-user for %@ validateOnly %d", user, validate);
+    if (!active(@"gamecenter") || ![pw length]) {
+        %orig;
+        return;
+    }
+    AIFLog(@"gk: hook on main thread %d", [NSThread isMainThread]);
+    if (![NSThread isMainThread]) {
+        // gamed answers its xpc clients on a background queue: wait for the PET right here, that also
+        // keeps gamed busy (it exits when idle) and keeps the reply on the queue it came from
+        NSString *pet = AIFPetFor(user, pw);
+        if (!pet) { AIFLog(@"no pet (gk): not sending the password to apple"); return; }
+        AIFLog(@"gk: calling original with pet");
+        %orig(user, pet, validate, handler);
+        AIFLog(@"gk: original returned");
+        return;
+    }
+    // main thread: gamed's main queue is not drained, so stay on a background queue and hold a
+    // transaction so gamed does not exit meanwhile
+    static void (*tb)(void), (*te)(void);
+    if (!tb) { tb = (void (*)(void))dlsym(RTLD_DEFAULT, "xpc_transaction_begin"); te = (void (*)(void))dlsym(RTLD_DEFAULT, "xpc_transaction_end"); }
+    if (tb && te) tb();
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        NSString *pet = AIFPetFor(user, pw);
+        if (!pet) { AIFLog(@"no pet (gk): not sending the password to apple"); if (tb && te) te(); return; }
+        AIFLog(@"gk: calling original with pet (bg)");
+        %orig(user, pet, validate, handler);
+        AIFLog(@"gk: original returned");
+        if (tb && te) te();
+    });
+}
+%end
+
+%end
+
+// gamed checks the signed Game Center bag (init.gc.apple.com) against the system roots. today it
+// chains to DigiCert Global Root G2, which iOS 6 does not have -> "Could not connect to Game Center
+// server". add that one root as an extra anchor; chain and SHA-1 signature are still checked.
+%group GKBag
+
+%hook GKStoreBag
+- (SecTrustRef)_createTrustForCertificates:(id)certs host:(id)host {
+    SecTrustRef t = %orig;
+    if (!t) return t;
+    static NSArray *anchors;
+    if (!anchors) {
+        NSData *der = [NSData dataWithBytes:aif_root_g2 length:aif_root_g2_len];
+        SecCertificateRef c = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)der);
+        if (c) anchors = [[NSArray alloc] initWithObjects:(__bridge_transfer id)c, nil];
+    }
+    if (anchors) {
+        SecTrustSetAnchorCertificates(t, (__bridge CFArrayRef)anchors);
+        SecTrustSetAnchorCertificatesOnly(t, false);
+    }
+    AIFLog(@"gc bag trust for %@: added G2 anchor %d", host, anchors != nil);
+    return t;
+}
+- (BOOL)_checkData:(id)data againstSignature:(id)sig withTrust:(SecTrustRef)trust {
+    BOOL ok = %orig;
+    AIFLog(@"gc bag signature check: %d", ok);
+    return ok;
+}
+%end
+
+%end
+
+// --- App Store / iTunes (itunesstored) ---
+static char kAIFNativeOp;   // on the ISStoreURLOperation: this is our native/fast request
+static char kAIFStoreResp;  // on the AuthenticateAttemptOperation: what native/fast answered
+
+// native/fast answer -> small summary (no token values) + a copy for iOS 6 without the fields that
+// made iOS 6 fail with "Cannot connect" in nov (StoreFix6: nested subscriptionStatus/accountFlags; status
+// -128 -> dialog loop). no whitelist: the full answer worked on 8.12., only drop the known trouble.
+static NSData *aifFilterAuthResponse(NSData *data, NSDictionary **summary) {
+    id p = data.length ? [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListMutableContainers format:NULL error:NULL] : nil;
+    if (![p isKindOfClass:[NSMutableDictionary class]]) { if (summary) *summary = @{@"empty": @YES}; return data; }
+    NSMutableDictionary *d = p;
+    NSString *ft = [d[@"failureType"] description] ?: @"", *cm = [d[@"customerMessage"] description] ?: @"";
+    BOOL token = [d[@"passwordToken"] length] > 0;
+    if (summary) *summary = @{@"failureType": ft, @"customerMessage": cm, @"token": @(token)};
+    NSMutableArray *removed = [NSMutableArray array];
+    if ([g_prefsBool(@"storeFilterResponse", @YES) boolValue]) {
+        for (NSString *k in @[@"subscriptionStatus", @"accountFlags", @"metrics"])
+            if (d[k]) { [d removeObjectForKey:k]; [removed addObject:k]; }
+        if (token && d[@"status"] && [d[@"status"] integerValue] != 0) { d[@"status"] = @0; [removed addObject:@"status->0"]; }
+    }
+    AIFLog(@"store response: token %d dsid %d failureType '%@' message '%@' | keys %@%@", token,
+        d[@"dsPersonId"] != nil, ft, cm.length > 120 ? [cm substringToIndex:120] : cm,
+        [[d allKeys] componentsJoinedByString:@","],
+        removed.count ? [@" | filtered " stringByAppendingString:[removed componentsJoinedByString:@","]] : @"");
+    if (!removed.count) return data;
+    NSData *out = [NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+    return out ?: data;
+}
+
+// apple wants the 2fa code: ipatool sees failureType "" + MZFinance.BadLogin.Configurator_message; with
+// the iOS 6 client the first answer was failureType -5000 + "Check the account information you entered
+// and try again." while the code already appeared on the other device (8.12. 21:07). no token either way.
+static BOOL aifLooksLike2FA(NSDictionary *r) {
+    if (!r || [r[@"token"] boolValue] || r[@"empty"]) return NO;
+    NSString *ft = r[@"failureType"], *cm = [r[@"customerMessage"] lowercaseString];
+    if ([cm rangeOfString:@"disabled"].location != NSNotFound) return NO;
+    return [cm rangeOfString:@"badlogin"].location != NSNotFound ||
+           [cm rangeOfString:@"check the account information"].location != NSNotFound ||
+           [ft isEqualToString:@"-5000"] || (!ft.length && cm.length);
+}
+
+// the user already typed password + 6-digit code (the "appended" way that worked by hand)
+static BOOL aifEndsWithCode(NSString *pw) {
+    if (pw.length < 7) return NO;
+    NSString *t = [pw substringFromIndex:pw.length - 6];
+    return [t rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
+}
+
+%group Store
+
+// iOS 6's AuthenticateAttemptOperation has two paths (found in itunesstored):
+//   _sendAuthenticateRequest: -> _shouldUseHeadlessRequest ?
+//       YES -> _newAuthenticateSrvURLOperation  (bag authenticateSrv -> old MZFinance /authenticate/,
+//              NOT sap-signed -> modern server 403s)
+//       NO  -> _newAuthenticateAccountURLOperation (bag authenticateAccount -> auth.itunes.apple.com/
+//              auth/v1/native/fast). that op's delegate is the operation itself, so iOS calls
+//              operation:willSendRequest: -> signRequest:forOperation:error:, which SAP-signs the
+//              request with the device's own FairPlay (ISFairPlaySAPSession) and sets
+//              X-Apple-ActionSignature. no mac service is needed, the device signs itself.
+// on the device (8.12.) iOS' signRequest:forOperation: did not sign, so the tweak signs the body itself
+// (aifSapSign), normalizes the url, filters the answer for iOS 6 and asks for the 2fa code (see below).
+%hook AuthenticateAttemptOperation
+
+// force native/fast instead of the old unsigned MZFinance path
+- (BOOL)_shouldUseHeadlessRequest {
+    BOOL orig = %orig;
+    if (active(@"store") && [g_prefsBool(@"storeNativeAuth", @YES) boolValue]) {
+        AIFLog(@"store: _shouldUseHeadlessRequest %d -> 0 (force native/fast)", orig);
+        return NO;
+    }
+    AIFLog(@"store: _shouldUseHeadlessRequest %d", orig);
+    return orig;
+}
+
+// result of the whole send step. if native/fast wants the 2fa code: ask for it (alert with code field),
+// append it to the password like ipatool and let iOS send the request again itself, so iOS keeps
+// handling cookies, account and dialogs exactly as on the successful 8.12. sign-in. one retry only,
+// never without a code from the user: a wrong password is not sent a second time.
+- (BOOL)_sendAuthenticateRequest:(NSError **)error {
+    objc_setAssociatedObject(self, &kAIFStoreResp, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    BOOL ok = %orig;
+    NSError *e = error ? *error : nil;
+    AIFLog(@"store: send authenticate -> %d, error %@ %ld %@", ok, e.domain, (long)e.code,
+        e.userInfo[NSLocalizedDescriptionKey] ?: @"");
+    NSDictionary *r = objc_getAssociatedObject(self, &kAIFStoreResp);
+    if (ok || !r || !active(@"store") || ![g_prefsBool(@"store2FAPrompt", @YES) boolValue] || !aifLooksLike2FA(r))
+        return ok;
+    id sr = [self signInResponse];
+    NSString *pw = [sr respondsToSelector:@selector(password)] ? [sr password] : nil;
+    if (!pw.length || aifEndsWithCode(pw)) {
+        AIFLog(@"store 2fa: not asking (password %@)", pw.length ? @"already ends with 6 digits" : @"missing");
+        return ok;
+    }
+    AIFLog(@"store 2fa: apple wants a code, asking");
+    NSString *code = AIFAskUser(@"Apple ID Verification",
+        @"Enter the verification code shown on your other Apple device.\n\nIf no code appeared, the password may be wrong: tap Cancel.", YES);
+    code = [[code componentsSeparatedByCharactersInSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]] componentsJoinedByString:@""];
+    if (code.length != 6) {
+        AIFLog(@"store 2fa: no code entered (%lu digits), giving up", (unsigned long)code.length);
+        return ok;
+    }
+    [sr setPassword:[pw stringByAppendingString:code]];
+    if (error) *error = nil;
+    objc_setAssociatedObject(self, &kAIFStoreResp, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    AIFLog(@"store 2fa: sending again with the code");
+    ok = %orig;
+    e = error ? *error : nil;
+    AIFLog(@"store 2fa: second send -> %d, error %@ %ld", ok, e.domain, (long)e.code);
+    if (!ok) [sr setPassword:pw];
+    return ok;
+}
+
+// iOS 6's bag sends the authenticate request to the old MZFinance endpoint, which 403s. redirect it
+// to auth.itunes.apple.com/auth/v1/native/fast BEFORE %orig, so iOS' own signRequest:forOperation:
+// signs the native/fast request with the device FairPlay. default endpoint pref storeNativeAuth.
+static NSString *const kAIFNativeFast = @"https://auth.itunes.apple.com/auth/v1/native/fast";
+
+// iOS 6's own signRequest:forOperation: does not set up a SAP session for the authenticate op, so the
+// native/fast request goes out unsigned (-> 204 empty). sign it ourselves with the device FairPlay,
+// over the exact request body (ipatool/bridge: X-Apple-ActionSignature = SAP-sign of the POST body;
+// signatureStringForData: already returns base64). the SAP session is cached after the first setup.
+static NSString *aifSapSign(NSData *body) {
+    Class setupCls = objc_getClass("SetupFairPlaySAPSessionOperation");
+    if (!setupCls || !body.length) return nil;
+    static ISFairPlaySAPSession *cached;
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    @synchronized (lock) {
+        if (!cached || ![cached isComplete]) {
+            @try {
+                id ctx = [[objc_getClass("SSMutableAuthenticationContext") alloc] init];
+                id op = [[setupCls alloc] initWithAuthenticationContext:ctx];
+                [op run];
+                cached = [op SAPSession];
+            } @catch (NSException *x) {
+                AIFLog(@"store sign: setup exception %@: %@", x.name, x.reason);
+                cached = nil;
+            }
+        }
+    }
+    if (!cached) return nil;
+    NSError *e = nil;
+    NSString *sig = [cached signatureStringForData:body error:&e];
+    if (!sig) AIFLog(@"store sign: signatureStringForData error %@ %ld", e.domain, (long)e.code);
+    return sig;
+}
+
+// runs after iOS signed the request: show which endpoint and whether the device produced the SAP
+// signature. never log the signature value itself, only its length.
+- (void)operation:(id)op willSendRequest:(id)req {
+    if (active(@"store") && [g_prefsBool(@"storeNativeAuth", @YES) boolValue] && [req isKindOfClass:MReq()]) {
+        NSMutableURLRequest *m = req;
+        NSString *p = m.URL.path;
+        // old path -> native/fast; and normalize native/fast/ (trailing slash, from today's bag) to the
+        // exact url without slash: the working nov request used .../native/fast, the device's
+        // .../native/fast/ gets a silent 204. the signature is over the body, so the url change is safe.
+        BOOL isAuth = [p rangeOfString:@"MZFinance"].location != NSNotFound || [p hasSuffix:@"/authenticate"]
+            || [p rangeOfString:@"native/fast"].location != NSNotFound;
+        if (isAuth && ![m.URL.absoluteString isEqualToString:kAIFNativeFast]) {
+            AIFLog(@"store: endpoint %@ -> native/fast (no trailing slash)", m.URL.absoluteString);
+            m.URL = [NSURL URLWithString:kAIFNativeFast];
+        }
+    }
+    @try {
+        %orig;
+    } @catch (NSException *x) {
+        AIFLog(@"store willSendRequest: exception %@: %@", x.name, x.reason);
+        @throw;
+    }
+    if (![req isKindOfClass:MReq()]) return;
+    NSMutableURLRequest *m = req;
+    NSString *sig = [m valueForHTTPHeaderField:@"X-Apple-ActionSignature"];
+    BOOL nativeFast = [m.URL.path rangeOfString:@"native/fast"].location != NSNotFound;
+    if (nativeFast) objc_setAssociatedObject(op, &kAIFNativeOp, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // iOS did not sign it: do it ourselves over the request body (device FairPlay)
+    if (!sig.length && nativeFast && active(@"store") && [g_prefsBool(@"storeNativeAuth", @YES) boolValue]) {
+        NSString *s = aifSapSign(m.HTTPBody);
+        if (s.length) {
+            [m setValue:s forHTTPHeaderField:@"X-Apple-ActionSignature"];
+            sig = s;
+            AIFLog(@"store: signed request ourselves (body %lu, sig len %lu)", (unsigned long)m.HTTPBody.length, (unsigned long)s.length);
+        } else {
+            AIFLog(@"store: could not sign request (body %lu)", (unsigned long)m.HTTPBody.length);
+        }
+    }
+    AIFLog(@"store willSendRequest %@%@ sap-sig %@ (len %lu)", m.URL.host, m.URL.path,
+        sig.length ? @"yes" : @"no", (unsigned long)sig.length);
+}
+
+// raw native/fast answer before iOS parses it: remember what apple said (for the 2fa retry above) and
+// hand iOS a copy without the fields iOS 6 cannot handle
+- (id)operation:(id)op processData:(id)data error:(NSError **)error {
+    id r = %orig;
+    if (!objc_getAssociatedObject(op, &kAIFNativeOp) || ![r isKindOfClass:[NSData class]]) return r;
+    NSDictionary *summary = nil;
+    NSData *out = aifFilterAuthResponse(r, &summary);
+    objc_setAssociatedObject(self, &kAIFStoreResp, summary, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return active(@"store") ? out : r;
+}
+
+- (id)_newAuthenticateAccountRequestParameters {
+    NSMutableDictionary *d = %orig;
+    if ([d isKindOfClass:[NSMutableDictionary class]]) {
+        BOOL hasId = [d[@"appleId"] length] > 0, hasPw = [d[@"password"] length] > 0;
+        if (active(@"store") && [g_prefsBool(@"storeNativeAuth", @YES) boolValue]) {
+            // native/fast expects why=signIn (ipatool/bridge). the password stays as typed; the 2fa code
+            // is added by the retry in _sendAuthenticateRequest: (or typed behind the password).
+            if (!d[@"why"]) d[@"why"] = @"signIn";
+        }
+        AIFLog(@"store authenticate params %@ (appleId %d password %d)", [d allKeys], hasId, hasPw);
+    }
+    return d;
+}
+%end
+
+%end
+
+// --- store bag (itunesstored, AppStore, MobileStore) ---
+// apple ships the store bag (bag.xml) with a broken signing certificate: every byte >= 0x80 was
+// replaced by U+FFFD (EF BF BD), so the DER no longer parses. it is also expired since 2018-05-30
+// ("iTunes Store URL Bag", issuer "iTunes Store Root"). iOS 6 rejects the bag -> "Cannot connect to
+// iTunes Store". StoreFix6 turned the check off everywhere, but the first bag request is plain http,
+// so anyone on the network could hand out their own bag (e.g. send authenticateAccount elsewhere).
+// here the bag is only accepted without a usable certificate when
+//   1. the certificate is exactly apple's damaged one (pattern below), and
+//   2. the bag arrived over https from an apple.com host (TLS checked by iOS, EV for the store).
+// every other bag goes through apple's normal check unchanged.
+static NSString *const kAIFBagOrigin = @"com.aronsz26.appleidfix.bagFromAppleTLS";
+static char kAIFDamagedCert;
+
+// apple's server decoded the DER as UTF-8: valid sequences stayed, invalid ones became U+FFFD. so the
+// damaged blob is valid UTF-8 throughout with many EF BF BD. a real certificate never is: one of this
+// size starts 30 82, and 0x82 is no valid UTF-8 lead byte. checked against all bag variants (damaged:
+// yes) and real roots (no).
+static BOOL aifIsAppleDamagedCert(NSData *d) {
+    const uint8_t *b = d.bytes;
+    NSUInteger n = d.length, rep = 0;
+    if (n < 64 || b[0] != 0x30) return NO;
+    for (NSUInteger i = 0; i < n;) {
+        uint8_t c = b[i];
+        NSUInteger k;
+        if (c < 0x80) { i++; continue; }
+        if (c >= 0xC2 && c <= 0xDF) k = 1;
+        else if (c >= 0xE0 && c <= 0xEF) k = 2;
+        else if (c >= 0xF0 && c <= 0xF4) k = 3;
+        else return NO;
+        if (i + k >= n) return NO;
+        for (NSUInteger j = 1; j <= k; j++)
+            if (b[i + j] < 0x80 || b[i + j] > 0xBF) return NO;
+        if (k == 2 && c == 0xEF && b[i + 1] == 0xBF && b[i + 2] == 0xBD) rep++;
+        i += 1 + k;
+    }
+    if (rep < 8) return NO;
+    NSData *a = [@"Apple Inc" dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *t = [@"iTunes Store" dataUsingEncoding:NSASCIIStringEncoding];
+    return [d rangeOfData:a options:0 range:NSMakeRange(0, n)].location != NSNotFound &&
+           [d rangeOfData:t options:0 range:NSMakeRange(0, n)].location != NSNotFound;
+}
+
+static BOOL aifBagFromAppleTLS(void) {
+    return [[[NSThread currentThread] threadDictionary][kAIFBagOrigin] boolValue];
+}
+
+static BOOL aifBagFixOn(void) {
+    return AIFEnabled() && !AIFTraceOnly() && [g_prefsBool(@"storeBagFix", @YES) boolValue];
+}
+
+static BOOL aifAcceptDamaged(id cert, NSString *what) {
+    BOOL tls = aifBagFromAppleTLS(), on = aifBagFixOn();
+    AIFLog(@"store bag: %@ on apple's damaged certificate, from apple https %d, fix on %d -> %@",
+        what, tls, on, (tls && on) ? @"accept" : @"reject");
+    return tls && on;
+}
+
+%group StoreBag
+
+%hook ISLoadURLBagOperation
+- (void)operation:(id)op finishedWithOutput:(id)output {
+    id resp = [op respondsToSelector:@selector(response)] ? [op performSelector:@selector(response)] : nil;
+    NSURL *u = [resp respondsToSelector:@selector(URL)] ? [resp URL] : nil;
+    if (!u && [op respondsToSelector:@selector(_activeURL)]) u = [op performSelector:@selector(_activeURL)];
+    NSInteger code = [resp respondsToSelector:@selector(statusCode)] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+    NSString *h = u.host.lowercaseString;
+    BOOL tls = [u.scheme.lowercaseString isEqualToString:@"https"] &&
+        ([h isEqualToString:@"apple.com"] || [h hasSuffix:@".apple.com"]) && (code == 0 || code == 200);
+    AIFLog(@"store bag: response %@://%@ %ld (%@), apple https %d", u.scheme, h, (long)code,
+        NSStringFromClass([resp class]), tls);
+    NSMutableDictionary *td = [[NSThread currentThread] threadDictionary];
+    id prev = td[kAIFBagOrigin];
+    td[kAIFBagOrigin] = @(tls);
+    @try {
+        %orig;
+    } @finally {
+        if (prev) td[kAIFBagOrigin] = prev;
+        else [td removeObjectForKey:kAIFBagOrigin];
+    }
+}
+%end
+
+%hook ISCertificate
+// gets the bag's certs: an array of DER blobs (log says "Could not create cert 0"), or a single one
+- (void)setCertificateData:(id)d {
+    NSData *first = [d isKindOfClass:[NSArray class]] ? ([d count] ? d[0] : nil) : d;
+    BOOL dmg = [first isKindOfClass:[NSData class]] && aifIsAppleDamagedCert(first);
+    objc_setAssociatedObject(self, &kAIFDamagedCert, dmg ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    AIFLog(@"store bag: certificate data %@ (%lu), damaged apple certificate %d, from apple https %d",
+        NSStringFromClass([d class]), (unsigned long)([d respondsToSelector:@selector(count)] ? [d count] : [d length]),
+        dmg, aifBagFromAppleTLS());
+    %orig;
+}
+- (BOOL)isValid {
+    BOOL ok = %orig;
+    if (!ok && objc_getAssociatedObject(self, &kAIFDamagedCert) && aifAcceptDamaged(self, @"isValid")) return YES;
+    return ok;
+}
+// the original reads the key of the certificate; the damaged one has none and the original would
+// crash itunesstored (StoreFix6 note). so on the damaged certificate it never runs.
+- (BOOL)checkData:(id)data againstSignature:(id)sig {
+    if (objc_getAssociatedObject(self, &kAIFDamagedCert)) return aifAcceptDamaged(self, @"signature");
+    return %orig;
+}
+- (BOOL)checkData:(id)data againstAppleSignature:(id)sig {
+    if (objc_getAssociatedObject(self, &kAIFDamagedCert)) return aifAcceptDamaged(self, @"apple signature");
+    return %orig;
+}
+%end
+
+%end
+
+// --- store capabilities (AppStore, MobileStore only) ---
+// the purchased page asks -[SUScriptDevice checkCapabilitiesPropertyListString:showFailureDialog:] ->
+// -[ISDevice checkCapabilities:withMismatches:] (MobileInstallationCheckCapabilitiesMatch) whether the
+// device has the app's requiredCapabilities. today's apps want e.g. arm64, the iPhone 5 is 32-bit, so
+// the page shows "This App is Incompatible With This iPhone" (capabilitiesDialog) and never tries the
+// purchase. iOS 6's "download the last compatible version" offer comes from apple's server as the answer
+// to that purchase, so let the attempt through and let the server decide. not in itunesstored: its own
+// check before the actual download stays, so a binary that really does not fit is not downloaded.
+static NSString *aifCompact(id o) {
+    NSString *s = [[o description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    while ([s rangeOfString:@"  "].location != NSNotFound) s = [s stringByReplacingOccurrencesOfString:@"  " withString:@" "];
+    return s.length > 300 ? [[s substringToIndex:300] stringByAppendingString:@"..."] : s;
+}
+
+%group StoreCaps
+
+%hook ISDevice
+- (BOOL)checkCapabilities:(id)caps withMismatches:(void *)mm {
+    BOOL ok = %orig;
+    if (ok) return ok;
+    // out param holds the mismatches retained (+1), the caller releases it: leave it untouched
+    id mis = mm ? *(__unsafe_unretained id *)mm : nil;
+    BOOL on = active(@"store") && [g_prefsBool(@"storeIgnoreCapabilities", @YES) boolValue];
+    AIFLog(@"store caps: required %@ | mismatched %@ -> %@", aifCompact(caps), aifCompact(mis),
+        on ? @"let apple's server decide" : @"blocked");
+    return on ? YES : ok;
+}
+%end
+
+%end
+
+// imagent (IMFoundation, _IMLog*) and apsd (CommonUtilities, _CUTLog*) have their own verbose log:
+// push token, courier, absinthe, registration. both can be forced on and to stdout, so point
+// stdout at a file. pref imLog, default off (turn on to debug).
+// the files can hold tokens, never copy them off the device unfiltered.
+static void forceVerboseLog(void) {
+    static BOOL done;
+    if (done) return;
+    NSString *proc = [NSProcessInfo processInfo].processName;
+    const char *pre = [proc isEqualToString:@"imagent"] ? "IM" : [proc isEqualToString:@"apsd"] ? "CUT" : NULL;
+    if (!pre || ![g_prefsBool(@"imLog", @NO) boolValue]) return;
+    char n[64];
+    snprintf(n, sizeof n, "_%sLogForceEnableEverything", pre);
+    void (*all)(BOOL) = (void (*)(BOOL))dlsym(RTLD_DEFAULT, n);
+    snprintf(n, sizeof n, "_%sLogForceEnable", pre);
+    void (*on)(BOOL) = (void (*)(BOOL))dlsym(RTLD_DEFAULT, n);
+    snprintf(n, sizeof n, "_%sLogForceWriteToStdout", pre);
+    void (*out)(BOOL) = (void (*)(BOOL))dlsym(RTLD_DEFAULT, n);
+    if (!all || !on || !out) return;
+    done = YES;
+    NSString *path = [NSString stringWithFormat:@"/var/mobile/Library/Logs/AppleIDFix-%@.log", proc];
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) {
+        dup2(fd, 1);
+        dup2(fd, 2);
+        close(fd);
+        setvbuf(stdout, NULL, _IOLBF, 0);
+    }
+    // _IMWillLog/_CUTWillLog only look at "everything" when force-enable is set too
+    on(YES);
+    all(YES);
+    out(YES);
+    AIFLog(@"%@ verbose log on", proc);
+}
+
+// game center bag fix, also used when the tweak is off or gamed cannot read the settings
+static void initBag(void) {
+    static BOOL gkb;
+    if (!gkb && objc_getClass("GKStoreBag")) { gkb = YES; %init(GKBag); AIFLog(@"hooked gc bag"); }
+}
+
+// iOS 6's own store debug log (SSDebugLog in StoreServices) is off by default. while we look at the
+// store sign-in, route it into our log: bag loading, which url is used, signing, errors. the original
+// is not called (it would print nothing at the default level anyway). lines that mention a password
+// or token are dropped. pref storeDebugLog, default off (turn on to debug), itunesstored only.
+static void aif_SSDebugLog(int level, NSString *fmt, ...) {
+    if (![fmt isKindOfClass:[NSString class]]) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *l = s.lowercaseString;
+    if ([l rangeOfString:@"password"].location != NSNotFound || [l rangeOfString:@"token"].location != NSNotFound) {
+        AIFLog(@"SS%d (line with credential dropped, %lu chars)", level, (unsigned long)s.length);
+        return;
+    }
+    if (s.length > 600) s = [[s substringToIndex:600] stringByAppendingString:@"..."];
+    AIFLog(@"SS%d %@", level, s);
+}
+
+// SAP self-test (no apple-id, no password): drive iOS 6's own SetupFairPlaySAPSessionOperation and
+// sign a dummy string, to prove the device's FairPlay produces a SAP signature + the legacy setup
+// (s.mzstatic.com cert, fpinit.../signSapSetup/legacy) still works. triggered by the darwin
+// notification com.aronsz26.appleidfix/saptest (aif-roots notify ...). itunesstored only.
+static void aifSapSelfTest(void) {
+    Class setupCls = objc_getClass("SetupFairPlaySAPSessionOperation");
+    if (!setupCls) { AIFLog(@"saptest: class missing"); return; }
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        @autoreleasepool {
+            @try {
+                id ctx = [[objc_getClass("SSMutableAuthenticationContext") alloc] init];
+                SetupFairPlaySAPSessionOperation *op = [[setupCls alloc] initWithAuthenticationContext:ctx];
+                AIFLog(@"saptest: running SAP setup (cert from s.mzstatic.com, setup via fpinit/legacy)...");
+                [op run];
+                ISFairPlaySAPSession *s = [op SAPSession];
+                AIFLog(@"saptest: SAPSession %@, cached %d, complete %d", s ? @"ok" : @"nil",
+                    [op usedCachedSession], s ? [s isComplete] : 0);
+                if (s) {
+                    NSError *e = nil;
+                    id sig = [s signatureStringForData:[@"appleidfix-saptest" dataUsingEncoding:NSUTF8StringEncoding] error:&e];
+                    AIFLog(@"saptest: signature %@ (len %lu), error %@ %ld", sig ? @"YES" : @"no",
+                        (unsigned long)[sig length], e.domain, (long)e.code);
+                }
+            } @catch (NSException *x) {
+                AIFLog(@"saptest: exception %@: %@", x.name, x.reason);
+            }
+        }
+    });
+}
+
+static void sapTestNotify(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef i) {
+    AIFLog(@"saptest: triggered");
+    aifSapSelfTest();
+}
+
+static void hookStoreDebugLog(void) {
+    static BOOL done;
+    if (done || ![g_prefsBool(@"storeDebugLog", @NO) boolValue]) return;
+    void *f = dlsym(RTLD_DEFAULT, "SSDebugLog");
+    if (!f) { AIFLog(@"store: SSDebugLog not found"); return; }
+    done = YES;
+    MSHookFunction(f, (void *)aif_SSDebugLog, NULL);
+    AIFLog(@"store: SSDebugLog routed to this log");
+}
+
+// store bag fix: iTunesStore.framework is in itunesstored and the store apps
+static void initStoreBag(void) {
+    static BOOL sb;
+    if (!sb && objc_getClass("ISCertificate") && objc_getClass("ISLoadURLBagOperation")) {
+        sb = YES;
+        %init(StoreBag);
+        AIFLog(@"hooked store bag (fix on %d)", aifBagFixOn());
+    }
+}
+
+// IMDAppleServices and friends get loaded late, so hook when the class shows up
+static void tryInit(void) {
+    forceVerboseLog();
+    static BOOL aa, ids, gk, st;
+    if (!aa && objc_getClass("AARequest")) { aa = YES; %init(AA); AIFLog(@"hooked AppleAccount"); }
+    if (!ids && objc_getClass("IMDAppleIDRegistrationCenter") && objc_getClass("FTProfileAuthenticationMessage")) { ids = YES; %init(IDS); AIFLog(@"hooked IDS"); }
+    if (!gk && objc_getClass("GKClientProxy")) { gk = YES; %init(GK); AIFLog(@"hooked gamed"); }
+    initBag();
+    initStoreBag();
+    if (!st && objc_getClass("AuthenticateAttemptOperation")) {
+        st = YES; %init(Store); AIFLog(@"hooked itunesstored"); hookStoreDebugLog();
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, sapTestNotify,
+            CFSTR("com.aronsz26.appleidfix/saptest"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
+}
+
+static void addImageBagOnly(const struct mach_header *mh, intptr_t slide) {
+    initBag();
+}
+
+// AppStore / MobileStore: only the store bag fix + capability gate, no other hooks in the store apps
+static void addImageStoreBagOnly(const struct mach_header *mh, intptr_t slide) {
+    initStoreBag();
+    static BOOL sc;
+    if (!sc && objc_getClass("ISDevice") && class_getInstanceMethod(objc_getClass("ISDevice"), @selector(checkCapabilities:withMismatches:))) {
+        sc = YES;
+        %init(StoreCaps);
+        AIFLog(@"hooked store capabilities");
+    }
+}
+
+static void addImage(const struct mach_header *mh, intptr_t slide) {
+    tryInit();
+}
+
+// --- SpringBoard: shows the 2fa code prompt for sandboxed daemons (see askViaSpringBoard) ---
+// UIKit is looked up at runtime: the dylib is also loaded into daemons (apsd, imagent, gamed) and must
+// not pull UIKit in there.
+@protocol AIFAlertish
+- (id)initWithTitle:(NSString *)t message:(NSString *)m delegate:(id)d cancelButtonTitle:(NSString *)c otherButtonTitles:(NSString *)o, ...;
+- (void)setAlertViewStyle:(NSInteger)st;
+- (id)textFieldAtIndex:(NSInteger)i;
+- (NSInteger)cancelButtonIndex;
+- (void)show;
+- (void)setKeyboardType:(NSInteger)k;
+- (void)setPlaceholder:(NSString *)p;
+- (NSString *)text;
+@end
+
+@interface AIFAsk : NSObject
+@property (nonatomic, copy) NSString *rid;
+@property (nonatomic) BOOL field;
+@end
+static AIFAsk *g_ask;
+@implementation AIFAsk
+- (void)alertView:(id<AIFAlertish>)a clickedButtonAtIndex:(NSInteger)i {
+    NSString *v = self.field ? [[a textFieldAtIndex:0] text] : @"";
+    NSDictionary *ans = @{@"ok": @(i != [a cancelButtonIndex]), @"value": v ?: @""};
+    [ans writeToFile:[NSString stringWithFormat:@"/var/mobile/Library/Caches/GameKit/aif-answer-%@.plist", self.rid] atomically:YES];
+    g_ask = nil;
+}
+@end
+
+static void sbAsk(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef ui) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *req = @"/var/mobile/Library/Caches/GameKit/aif-ask.plist";
+        NSDictionary *r = [NSDictionary dictionaryWithContentsOfFile:req];
+        [[NSFileManager defaultManager] removeItemAtPath:req error:NULL];
+        Class AV = NSClassFromString(@"UIAlertView");
+        if (!AV || ![r[@"id"] length] || time(NULL) - [r[@"t"] longValue] > 60) return;
+        AIFAsk *d = [AIFAsk new];
+        d.rid = r[@"id"];
+        d.field = [r[@"field"] boolValue];
+        id<AIFAlertish> a = [(id<AIFAlertish>)[AV alloc] initWithTitle:r[@"title"] message:r[@"message"] delegate:d
+                                                      cancelButtonTitle:@"Cancel" otherButtonTitles:@"OK", nil];
+        if (d.field) {
+            [a setAlertViewStyle:2];  // UIAlertViewStylePlainTextInput
+            id<AIFAlertish> t = [a textFieldAtIndex:0];
+            [t setKeyboardType:4];    // UIKeyboardTypeNumberPad
+            [t setPlaceholder:@"Code"];
+        }
+        g_ask = d;
+        [a show];
+        AIFLog(@"ask: showing prompt");
+    });
+}
+
+static void prefsChanged(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef ui) {
+    AIFLoadPrefs();
+}
+
+%ctor {
+    @autoreleasepool {
+        AIFLoadPrefs();
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, prefsChanged,
+                                        CFSTR("com.aronsz26.appleidfix/prefs"), NULL, CFNotificationSuspensionBehaviorCoalesce);
+        NSString *proc = [NSProcessInfo processInfo].processName;
+        if ([proc isEqualToString:@"SpringBoard"]) {
+            // only the prompt for sandboxed daemons, no hooks in SpringBoard
+            if (AIFEnabled())
+                CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, sbAsk,
+                                                CFSTR("com.aronsz26.appleidfix/ask"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+            return;
+        }
+        if (!AIFEnabled()) {
+            // the game center bag fix only adds a trust anchor and needs no settings, gamed may not
+            // even be able to read them (sandbox)
+            if ([proc isEqualToString:@"gamed"]) _dyld_register_func_for_add_image(addImageBagOnly);
+            AIFLog(@"loaded in %@, disabled", proc);
+            return;
+        }
+        if ([proc isEqualToString:@"AppStore"] || [proc isEqualToString:@"MobileStore"]) {
+            _dyld_register_func_for_add_image(addImageStoreBagOnly);
+            AIFLog(@"loaded in %@ (store bag only, trace only %d)", proc, AIFTraceOnly());
+            return;
+        }
+        _dyld_register_func_for_add_image(addImage);
+        AIFLog(@"loaded in %@ (trace only %d)", proc, AIFTraceOnly());
+    }
+}

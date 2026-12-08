@@ -1,0 +1,12 @@
+third_party/mbedtls/
+build/
+packages/
+.theos/
+obj/
+*.o
+*.a
+.venv/
+__pycache__/
+*.syms.pickle
+tools/mac-anisette/mac-anisette
+tweak/.build-host

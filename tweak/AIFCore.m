@@ -1,0 +1,313 @@
+#import "AIFCore.h"
+
+#include <CommonCrypto/CommonDigest.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include <notify.h>
+#include "gsa.h"
+#include "gsa_crypto.h"
+
+// CFUserNotification isn't in the iOS sdk headers
+typedef struct __CFUserNotification *CFUserNotificationRef;
+extern CFUserNotificationRef CFUserNotificationCreate(CFAllocatorRef, CFTimeInterval, CFOptionFlags, SInt32 *, CFDictionaryRef);
+extern SInt32 CFUserNotificationReceiveResponse(CFUserNotificationRef, CFTimeInterval, CFOptionFlags *);
+extern CFStringRef CFUserNotificationGetResponseValue(CFUserNotificationRef, CFStringRef, CFIndex);
+extern const CFStringRef kCFUserNotificationAlertHeaderKey;
+extern const CFStringRef kCFUserNotificationAlertMessageKey;
+extern const CFStringRef kCFUserNotificationDefaultButtonTitleKey;
+extern const CFStringRef kCFUserNotificationAlternateButtonTitleKey;
+extern const CFStringRef kCFUserNotificationTextFieldTitlesKey;
+extern const CFStringRef kCFUserNotificationTextFieldValuesKey;
+#define kCFUserNotificationPlainAlertLevel 3
+#define kCFUserNotificationDefaultResponse 0
+
+static NSDictionary *g_prefs;
+static NSMutableDictionary *g_cache; // key -> @{pet, exp, adsid}
+static dispatch_queue_t g_gsaq;
+
+// sandboxed daemons (gamed) cannot read /var/mobile/Library/Preferences, but they can read their
+// own cache folder. processes that can read the real prefs leave a copy there.
+#define AIF_PREFS_MAIN @"/var/mobile/Library/Preferences/" AIF_DOMAIN ".plist"
+#define AIF_PREFS_GK   @"/var/mobile/Library/Caches/GameKit/" AIF_DOMAIN ".plist"
+
+void AIFLoadPrefs(void) {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:AIF_PREFS_MAIN];
+    // no prefs file at all (normally postinst makes one via aif-roots prefs-init): processes running as
+    // mobile create it, so the per-device anisette works without opening the settings first. never as
+    // root, the file has to stay writable for Preferences.
+    if (!d && getuid() == 501) d = @{};
+    if (d && ![d[@"deviceID"] length]) {
+        // random id for the per-device anisette service, made once, nothing personal in it
+        uint8_t r[16];
+        arc4random_buf(r, sizeof r);
+        NSMutableString *hex = [NSMutableString string];
+        for (int i = 0; i < 16; i++) [hex appendFormat:@"%02x", r[i]];
+        NSMutableDictionary *m = [d mutableCopy];
+        m[@"deviceID"] = hex;
+        if ([m writeToFile:AIF_PREFS_MAIN atomically:YES]) d = m;
+    }
+    if (d) {
+        NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:AIF_PREFS_GK];
+        if (![old isEqualToDictionary:d] && [[NSFileManager defaultManager] fileExistsAtPath:@"/var/mobile/Library/Caches/GameKit"])
+            [d writeToFile:AIF_PREFS_GK atomically:YES];
+    } else {
+        d = [NSDictionary dictionaryWithContentsOfFile:AIF_PREFS_GK];
+    }
+    g_prefs = [d copy] ?: @{};
+}
+
+static id pref(NSString *k, id def) {
+    id v = g_prefs[k];
+    return v ?: def;
+}
+
+// active right after installing: enabled on, "log only" off unless the user changes it
+BOOL AIFEnabled(void) { return [pref(@"enabled", @YES) boolValue]; }
+BOOL AIFTraceOnly(void) { return [pref(@"traceOnly", @NO) boolValue]; }
+BOOL AIFServiceOn(NSString *k) { return [pref([@"svc_" stringByAppendingString:k], @YES) boolValue]; }
+
+void AIFLog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"[AppleIDFix] %@", s);
+    // no usb syslog on the test phone, so also append to a file (sandboxed daemons may not get there)
+    FILE *f = fopen("/var/mobile/Library/Logs/AppleIDFix.log", "a");
+    if (!f) f = fopen("/var/mobile/Library/Caches/GameKit/AppleIDFix.log", "a");
+    if (f) {
+        time_t t = time(NULL);
+        char ts[16];
+        strftime(ts, sizeof ts, "%H:%M:%S", localtime(&t));
+        fprintf(f, "%s %s[%d] %s\n", ts, [NSProcessInfo processInfo].processName.UTF8String, getpid(), s.UTF8String);
+        fclose(f);
+    }
+}
+
+static gsa_anisette_url g_au;
+
+NSDictionary *AIFAnisette(void) {
+    NSString *url = pref(@"anisetteURL", @"");
+    if (!url.length) url = AIF_DEFAULT_ANISETTE; // empty field = the public service
+    memset(&g_au, 0, sizeof g_au);
+    snprintf(g_au.url, sizeof g_au.url, "%s", url.UTF8String);
+    // per-device service (our public one): the first call may provision this device's identity,
+    // which sends two requests straight to gsa.apple.com
+    NSString *dev = pref(@"deviceID", @"");
+    // default on: the public service only knows the per-device mode
+    if ([pref(@"perDevice", @YES) boolValue] && dev.length == 32) {
+        snprintf(g_au.device, sizeof g_au.device, "%s", dev.UTF8String);
+        gsa_http_allow_apple(1);
+    }
+    NSDictionary *an = CFBridgingRelease(gsa_anisette_from_url(&g_au));
+    if (!an) AIFLog(@"anisette: none (service status %d)", g_au.last_status);
+    return an;
+}
+
+void AIFDecorate(NSMutableURLRequest *r) {
+    NSDictionary *an = AIFAnisette();
+    if (!an) { AIFLog(@"no anisette for %@", r.URL.host); return; }
+    // keepClientInfo: leave the device's own X-MMe-Client-Info (iPhone) instead of the windows one.
+    // setup.icloud.com seems to choke on the mismatch; gsa.apple.com we reach directly, not here.
+    BOOL keepCI = [[NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/" AIF_DOMAIN ".plist"][@"keepDeviceClientInfo"] ?: @YES boolValue];
+    for (NSString *k in an) {
+        if (keepCI && [k caseInsensitiveCompare:@"X-MMe-Client-Info"] == NSOrderedSame &&
+            [r valueForHTTPHeaderField:@"X-MMe-Client-Info"].length)
+            continue;
+        [r setValue:an[k] forHTTPHeaderField:k];
+    }
+}
+
+static CFDictionaryRef anisette_cb(void *ctx) {
+    return (CFDictionaryRef)CFBridgingRetain(AIFAnisette());
+}
+
+// sandboxed daemons (gamed) may not open a CFUserNotification. they hand the question to SpringBoard:
+// request file in gamed's cache folder (both can reach it), darwin notification, answer file back.
+#define AIF_ASK_DIR @"/var/mobile/Library/Caches/GameKit"
+static NSString *askViaSpringBoard(NSString *title, NSString *msg, BOOL field) {
+    NSString *rid = [[NSUUID UUID] UUIDString];
+    NSString *req = [AIF_ASK_DIR stringByAppendingPathComponent:@"aif-ask.plist"];
+    NSString *ans = [AIF_ASK_DIR stringByAppendingPathComponent:[NSString stringWithFormat:@"aif-answer-%@.plist", rid]];
+    if (![@{@"id": rid, @"title": title, @"message": msg, @"field": @(field), @"t": @(time(NULL))} writeToFile:req atomically:YES]) {
+        AIFLog(@"ask: cannot write request");
+        return nil;
+    }
+    notify_post("com.aronsz26.appleidfix/ask");
+    AIFLog(@"ask: handed to SpringBoard");
+    for (int i = 0; i < 360; i++) {  // 3 min
+        usleep(500000);
+        NSDictionary *a = [NSDictionary dictionaryWithContentsOfFile:ans];
+        if (!a) continue;
+        [[NSFileManager defaultManager] removeItemAtPath:ans error:NULL];
+        return [a[@"ok"] boolValue] ? (a[@"value"] ?: @"") : nil;
+    }
+    AIFLog(@"ask: no answer from SpringBoard");
+    return nil;
+}
+
+static NSString *ask(NSString *title, NSString *msg, BOOL field) {
+    // gamed is sandboxed, its alerts never show up
+    if ([[NSProcessInfo processInfo].processName isEqualToString:@"gamed"]) return askViaSpringBoard(title, msg, field);
+    NSMutableDictionary *d = [@{
+        (__bridge id)kCFUserNotificationAlertHeaderKey: title,
+        (__bridge id)kCFUserNotificationAlertMessageKey: msg,
+        (__bridge id)kCFUserNotificationDefaultButtonTitleKey: @"OK",
+        (__bridge id)kCFUserNotificationAlternateButtonTitleKey: @"Cancel",
+    } mutableCopy];
+    if (field) d[(__bridge id)kCFUserNotificationTextFieldTitlesKey] = @[@"Code"];
+    SInt32 err = 0;
+    CFUserNotificationRef n = CFUserNotificationCreate(NULL, 180, kCFUserNotificationPlainAlertLevel, &err, (__bridge CFDictionaryRef)d);
+    if (!n) return askViaSpringBoard(title, msg, field);
+    CFOptionFlags resp = 0;
+    if (CFUserNotificationReceiveResponse(n, 180, &resp) != 0) {
+        CFRelease(n);
+        return askViaSpringBoard(title, msg, field);
+    }
+    NSString *v = nil;
+    if ((resp & 3) == kCFUserNotificationDefaultResponse)
+        v = field ? [(__bridge NSString *)CFUserNotificationGetResponseValue(n, kCFUserNotificationTextFieldValuesKey, 0) copy] : @"";
+    CFRelease(n);
+    return v;
+}
+
+NSString *AIFAskUser(NSString *title, NSString *msg, BOOL field) {
+    return ask(title, msg, field);
+}
+
+static NSString *cacheKey(NSString *user, NSString *pw) {
+    NSData *d = [[NSString stringWithFormat:@"%@\n%@", user.lowercaseString, pw] dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char h[32];
+    CC_SHA256(d.bytes, (CC_LONG)d.length, h);
+    char hex[33];
+    gsa_hex(h, 16, hex);
+    return @(hex);
+}
+
+static void petLogin(NSString *user, NSString *password, NSString *key);
+
+static NSString *cachedPet(NSString *user, NSString *password) {
+    @synchronized(g_cache) {
+        NSDictionary *c = g_cache[cacheKey(user, password)];
+        if (c && [c[@"exp"] doubleValue] > CFAbsoluteTimeGetCurrent()) return c[@"pet"];
+    }
+    return nil;
+}
+
+// runs gsa (+2fa alert) on a background queue. the caller waits at most `timeout` s, so a pending
+// 2fa code never blocks the request thread into the watchdog. a timed-out login keeps running and
+// caches the pet for the next attempt. one login per user/password at a time.
+NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout) {
+    if (!user.length || !password.length) return nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_cache = [NSMutableDictionary new];
+        g_gsaq = dispatch_queue_create("aif.gsa", NULL);
+    });
+    NSString *hit = cachedPet(user, password);
+    if (hit) return hit;
+
+    NSString *key = cacheKey(user, password);
+    static NSMutableSet *inflight;
+    static dispatch_once_t io;
+    dispatch_once(&io, ^{ inflight = [NSMutableSet new]; });
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    @synchronized(inflight) {
+        if ([inflight containsObject:key]) {
+            // another attempt is already logging in; just wait for the cache
+        } else {
+            [inflight addObject:key];
+            dispatch_async(g_gsaq, ^{
+                petLogin(user, password, key);
+                @synchronized(inflight) { [inflight removeObject:key]; }
+                dispatch_semaphore_signal(sem);
+            });
+        }
+    }
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+    return cachedPet(user, password);
+}
+
+NSString *AIFPetFor(NSString *user, NSString *password) {
+    // on the main thread cap the wait well under the ~20s watchdog
+    return AIFPetForTimeout(user, password, [NSThread isMainThread] ? 12 : 90);
+}
+
+static void petLogin(NSString *user, NSString *password, NSString *key) {
+    @autoreleasepool {
+        __block NSString *pet = nil;
+        {
+            NSString *pw = password, *code = nil;
+        if ([pref(@"codeMode", @"ask") isEqual:@"appended"]) {
+            char *p = NULL, *cd = NULL;
+            if (gsa_split_appended_code(password.UTF8String, &p, &cd)) {
+                NSString *a = [NSString stringWithUTF8String:p], *b = [NSString stringWithUTF8String:cd];
+                if (a && b) { pw = a; code = b; }
+                memset(p, 0, strlen(p));
+            }
+            free(p); free(cd);
+        }
+        gsa_http_allow_apple(1);
+        gsa_session *s = gsa_session_create(user.UTF8String);
+        gsa_session_set_anisette(s, anisette_cb, NULL);
+        NSString *ua = pref(@"userAgent", @"");
+        if (ua.length) gsa_session_set_user_agent(s, ua.UTF8String);
+        int r = gsa_login(s, pw.UTF8String);
+        AIFLog(@"gsa login: %s (ec %ld)", gsa_strerror(r), gsa_last_ec(s));
+        if (r == GSA_NEED_2FA_DEVICE) {
+            if (!code) {
+                gsa_2fa_request_push(s);
+                code = ask(@"Apple ID Verification", [NSString stringWithFormat:@"Enter the verification code shown on your other device for %@.", user], YES);
+            }
+            if (code.length && gsa_2fa_submit_code(s, code.UTF8String) == GSA_OK) r = gsa_login(s, pw.UTF8String);
+        } else if (r == GSA_NEED_2FA_SMS) {
+            if (!code && gsa_sms_request(s, 1) == GSA_OK)
+                code = ask(@"Apple ID Verification", [NSString stringWithFormat:@"Enter the verification code sent by text message for %@.", user], YES);
+            if (code.length && gsa_sms_submit(s, 1, code.UTF8String) == GSA_OK) r = gsa_login(s, pw.UTF8String);
+        }
+        if (r == GSA_OK && gsa_pet(s)) {
+            pet = [(__bridge NSString *)gsa_pet(s) copy];
+            NSString *adsid = [(__bridge NSString *)gsa_adsid(s) copy] ?: @"";
+            @synchronized(g_cache) { g_cache[user.lowercaseString] = adsid; }
+            AIFLog(@"got pet (%lu chars)", (unsigned long)pet.length);
+        } else {
+            AIFLog(@"no pet: %s ec %ld %s", gsa_strerror(r), gsa_last_ec(s), gsa_last_em(s));
+        }
+        gsa_session_free(s);
+        }
+        if (pet) {
+            @synchronized(g_cache) {
+                NSString *adsid = g_cache[user.lowercaseString] ?: @"";
+                g_cache[key] = @{@"pet": pet, @"exp": @(CFAbsoluteTimeGetCurrent() + 240), @"adsid": adsid};
+            }
+        }
+    }
+}
+
+NSString *AIFAdsidFor(NSString *user) {
+    if (!g_cache) return nil;
+    @synchronized(g_cache) { return g_cache[user.lowercaseString]; }
+}
+
+BOOL AIFParseBasic(NSString *auth, NSString **user, NSString **pw) {
+    if (![auth hasPrefix:@"Basic "]) return NO;
+    // no NSData base64 api on iOS 6
+    size_t n = 0;
+    uint8_t *raw = gsa_b64_decode([auth substringFromIndex:6].UTF8String, &n);
+    NSString *s = raw ? [[NSString alloc] initWithBytes:raw length:n encoding:NSUTF8StringEncoding] : nil;
+    if (raw) { memset(raw, 0, n); free(raw); }
+    NSRange c = [s rangeOfString:@":"];
+    if (c.location == NSNotFound) return NO;
+    *user = [s substringToIndex:c.location];
+    *pw = [s substringFromIndex:c.location + 1];
+    return YES;
+}
+
+NSString *AIFMakeBasic(NSString *user, NSString *pw) {
+    NSData *d = [[NSString stringWithFormat:@"%@:%@", user, pw] dataUsingEncoding:NSUTF8StringEncoding];
+    char *b = gsa_b64_encode(d.bytes, d.length);
+    NSString *r = b ? [@"Basic " stringByAppendingString:@(b)] : nil;
+    free(b);
+    return r;
+}

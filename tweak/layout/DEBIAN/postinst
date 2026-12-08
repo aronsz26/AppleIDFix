@@ -1,0 +1,8 @@
+#!/bin/sh
+# add the roots ios 6 lacks for apple's and our servers (only missing ones, see aif-roots.c)
+/usr/libexec/aif-roots add || true
+chown _securityd /var/Keychains/TrustStore.sqlite3 2>/dev/null || true
+killall -9 securityd 2>/dev/null || true
+# the tweak is active right after installing: make the prefs with a device id for the public anisette
+/usr/libexec/aif-roots prefs-init || true
+exit 0

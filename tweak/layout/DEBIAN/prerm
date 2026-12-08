@@ -1,0 +1,7 @@
+#!/bin/sh
+# on removal take out only the roots this package added
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  /usr/libexec/aif-roots remove || true
+  killall -9 securityd 2>/dev/null || true
+fi
+exit 0

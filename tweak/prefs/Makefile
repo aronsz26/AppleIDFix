@@ -1,0 +1,14 @@
+TARGET := iphone:clang:9.3:6.0
+ARCHS = armv7
+SYSROOT = $(HOME)/builds/sdk/iPhoneOS9.3-armv7.sdk
+
+include $(THEOS)/makefiles/common.mk
+
+BUNDLE_NAME = AppleIDFixPrefs
+AppleIDFixPrefs_FILES = AIFRootListController.m
+AppleIDFixPrefs_INSTALL_PATH = /Library/PreferenceBundles
+AppleIDFixPrefs_FRAMEWORKS = UIKit
+AppleIDFixPrefs_PRIVATE_FRAMEWORKS = Preferences
+AppleIDFixPrefs_CFLAGS = -fobjc-arc
+
+include $(THEOS_MAKE_PATH)/bundle.mk

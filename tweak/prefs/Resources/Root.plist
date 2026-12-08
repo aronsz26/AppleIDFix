@@ -1,0 +1,209 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Signs you in to iCloud, iMessage, Game Center and the App Store again. For iCloud, iMessage and Game Center your password is replaced by a short-lived Apple token before it is sent. "Log only" changes nothing and just writes a log for troubleshooting.</string>
+			<key>label</key>
+			<string>AppleIDFix Classic</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>enabled</string>
+			<key>label</key>
+			<string>Enabled</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>traceOnly</string>
+			<key>label</key>
+			<string>Log only</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Address of the sign-in service (anisette). Leave empty to use the public service. Only change this if you run your own.</string>
+			<key>label</key>
+			<string>Sign-in service</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>autoCaps</key>
+			<string>None</string>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>anisetteURL</string>
+			<key>keyboard</key>
+			<string>URL</string>
+			<key>label</key>
+			<string>URL</string>
+			<key>noAutoCorrect</key>
+			<true/>
+			<key>placeholder</key>
+			<string>https://anisette.classicproject.app/</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>autoCaps</key>
+			<string>None</string>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>userAgent</string>
+			<key>label</key>
+			<string>User-Agent</string>
+			<key>noAutoCorrect</key>
+			<true/>
+			<key>placeholder</key>
+			<string>automatic</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>"Ask": Apple sends a code to your other device and a window asks for it. "Appended": the last 6 digits of the password are the code.</string>
+			<key>label</key>
+			<string>Verification code</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<string>ask</string>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>codeMode</string>
+			<key>label</key>
+			<string>Code</string>
+			<key>validTitles</key>
+			<array>
+				<string>Ask</string>
+				<string>Appended to password</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>ask</string>
+				<string>appended</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Services</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>svc_icloud</string>
+			<key>label</key>
+			<string>iCloud / Apple ID</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>svc_ids</string>
+			<key>label</key>
+			<string>iMessage / FaceTime</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>svc_gamecenter</string>
+			<key>label</key>
+			<string>Game Center</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>svc_store</string>
+			<key>label</key>
+			<string>App Store / iTunes</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Store sign-in only. On: route the sign-in to Apple's current endpoint, which the device signs itself (FairPlay). Off: use the old endpoint. Takes effect when App Store / iTunes is on and Log only is off.</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.aronsz26.appleidfix/prefs</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.aronsz26.appleidfix</string>
+			<key>key</key>
+			<string>storeNativeAuth</string>
+			<key>label</key>
+			<string>Current sign-in endpoint</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>AppleIDFix Classic</string>
+</dict>
+</plist>
