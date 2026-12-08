@@ -61,6 +61,8 @@ BUILD_HOST=myhost tweak/build.sh
 - The tweak hooks the places where iOS 6 is about to send the password (accountsd and Settings, `loginDelegates` on setup.icloud.com, imagent, gamed), signs in with GrandSlam and puts the token in.
 - For the App Store the sign-in goes to Apple's current endpoint and the device signs the request itself with its own FairPlay. The store settings file is only accepted without a valid certificate when it came from apple.com over verified HTTPS.
 
-## Credits
+## License
 
-mbedTLS (Apache-2.0). AppleIDFix Classic is not affiliated with, endorsed by or connected to Apple Inc.
+GPL-3.0, see [LICENSE](LICENSE). Uses mbedTLS (Apache-2.0), fetched at build time.
+
+AppleIDFix Classic is not affiliated with, endorsed by or connected to Apple Inc.
