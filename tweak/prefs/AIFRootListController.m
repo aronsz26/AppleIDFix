@@ -13,6 +13,7 @@ extern char ***_NSGetEnviron(void);  // crt_externs.h is not in the ios sdk
 @interface PSListController : UIViewController
 - (NSArray *)loadSpecifiersFromPlistName:(NSString *)name target:(id)target;
 - (void)reloadSpecifiers;
+- (void)reloadSpecifierID:(NSString *)i;
 @end
 
 @interface AIFRootListController : PSListController <UIAlertViewDelegate>
@@ -50,16 +51,22 @@ static int aifPush(NSArray *args, NSString **out, NSString **err) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-// apple's activation service as mirrored on status.classicproject.app (http, ios 6 can't do its tls).
-// nil = couldn't check. NSURLRequest/NSURLConnection by name: the 9.3 sdk puts them in CFNetwork, ios 6 in Foundation
-static NSString *appleActivationState(void) {
+// status.classicproject.app (http, ios 6 can't do its tls), blocking, nil = couldn't load.
+// NSURLRequest/NSURLConnection by name: the 9.3 sdk puts them in CFNetwork, ios 6 in Foundation
+static NSDictionary *statusJSON(void) {
     Class req = NSClassFromString(@"NSURLRequest"), conn = NSClassFromString(@"NSURLConnection");
     if (!req || !conn) return nil;
     id rq = [req requestWithURL:[NSURL URLWithString:@"http://status.classicproject.app/api/status.json"]
                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:8];
     NSData *d = [conn sendSynchronousRequest:rq returningResponse:NULL error:NULL];
     id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
-    if (![j isKindOfClass:[NSDictionary class]] || ![j[@"apple"] isKindOfClass:[NSArray class]]) return nil;
+    return [j isKindOfClass:[NSDictionary class]] ? j : nil;
+}
+
+// apple's activation service as mirrored there, nil = couldn't check
+static NSString *appleActivationState(void) {
+    NSDictionary *j = statusJSON();
+    if (![j[@"apple"] isKindOfClass:[NSArray class]]) return nil;
     for (id a in j[@"apple"])
         if ([a isKindOfClass:[NSDictionary class]] && [a[@"name"] isEqual:@"iOS Device Activation"]
             && [a[@"state"] isKindOfClass:[NSString class]])
@@ -69,6 +76,45 @@ static NSString *appleActivationState(void) {
 
 @implementation AIFRootListController {
     NSString *_push;
+    NSDictionary *_status;
+    BOOL _statusLoading;
+}
+
+// status rows load in the background, the page shows right away
+- (void)loadStatus {
+    if (_status || _statusLoading) return;
+    _statusLoading = YES;
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        NSDictionary *j = statusJSON();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            _statusLoading = NO;
+            _status = j;
+            [self reloadSpecifierID:@"statusSignin"];
+            [self reloadSpecifierID:@"statusApple"];
+        });
+    });
+}
+
+- (id)signinStatus:(id)spec {
+    if (_statusLoading) return @"Checking…";
+    for (id sv in ([_status[@"services"] isKindOfClass:[NSArray class]] ? _status[@"services"] : nil))
+        if ([sv isKindOfClass:[NSDictionary class]] && [sv[@"id"] isEqual:@"signin"])
+            return [sv[@"up"] boolValue] ? @"Running" : @"Down";
+    return @"Unknown";
+}
+
+- (id)appleStatus:(id)spec {
+    if (_statusLoading) return @"Checking…";
+    if (![_status[@"apple"] isKindOfClass:[NSArray class]]) return @"Unknown";
+    NSMutableArray *bad = [NSMutableArray array];
+    NSString *first = nil;
+    for (id a in _status[@"apple"]) {
+        if (![a isKindOfClass:[NSDictionary class]] || [a[@"state"] isEqual:@"ok"]) continue;
+        if (!first) first = [NSString stringWithFormat:@"%@ %@", a[@"name"], a[@"state"]];
+        [bad addObject:a];
+    }
+    if (!bad.count) return @"No problems";
+    return bad.count == 1 ? first : [NSString stringWithFormat:@"%@ +%lu", first, (unsigned long)bad.count - 1];
 }
 
 - (id)specifiers {
@@ -84,16 +130,20 @@ static NSString *appleActivationState(void) {
                 [sp setProperty:[self pushFooter] forKey:@"footerText"];
             else if ([i isEqualToString:@"pushRepair"] && ![_push isEqualToString:@"broken"])
                 [m removeObject:sp];
+            else if ([i isEqualToString:@"pushReconnect"] && ![_push isEqualToString:@"ok"])
+                [m removeObject:sp];
         }
         s = m;
         [self setValue:s forKey:@"_specifiers"];
+        [self loadStatus];
     }
     return s;
 }
 
 - (NSString *)pushFooter {
     if ([_push isEqualToString:@"ok"])
-        return @"iMessage needs Apple Push. On this iPhone it is ready.";
+        return @"iMessage needs Apple Push. On this iPhone it is ready. Messages don't arrive after signing in? "
+               @"Tap Reconnect iMessage.";
     if ([_push isEqualToString:@"broken"])
         return @"iMessage needs Apple Push, and it can't work on this iPhone: the activation files don't match "
                @"(this happens after restoring with old activation files). Repair activates the iPhone again.";
@@ -118,6 +168,16 @@ static NSString *appleActivationState(void) {
                                       otherButtonTitles:ok, nil];
     a.tag = tag;
     [a show];
+}
+
+- (void)reconnectPush:(id)spec {
+    NSString *err = nil;
+    int r = aifPush(@[@"reconnect"], NULL, &err);
+    [self ask:(r == 0 ? @"Reconnected" : @"Didn't work")
+        message:(r == 0 ? @"Apple Push and iMessage were restarted. Give it a minute, then send yourself a message to check."
+                        : (err.length ? err : [NSString stringWithFormat:@"The helper failed (%d).", r]))
+             ok:nil
+            tag:0];
 }
 
 - (void)repairPush:(id)spec {

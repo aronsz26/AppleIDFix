@@ -1,6 +1,7 @@
 // aif-push: is the apple push identity there, and if not, deactivate so ios activates again.
 //   aif-push status                 -> ok | broken | broken-9900 | unactivated:<state> | error
 //   aif-push deactivate --confirm   -> backup path, then reactivated | not-activated
+//   aif-push reconnect              -> restarts apsd + imagent (helped on the 3GS when messages didn't flow)
 // ios reactivates by itself in the background a few seconds after Deactivate (seen on the 4S)
 // installed setuid root (backup needs root), signed with com.apple.lockdownd.allow-deactivate
 #include <CoreFoundation/CoreFoundation.h>
@@ -183,9 +184,20 @@ static int cmd_deactivate(void *c) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "reconnect")) {
+        if (setuid(0)) {
+            fprintf(stderr, "needs root\n");
+            return 2;
+        }
+        // both come back by themselves (launchd), launchctl doesn't work after a tethered boot
+        char *a[] = {"/usr/bin/killall", "-9", "apsd", "imagent", NULL};
+        run(a);
+        puts("ok");
+        return 0;
+    }
     int deact = argc > 2 && !strcmp(argv[1], "deactivate") && !strcmp(argv[2], "--confirm");
     if (!deact && !(argc > 1 && !strcmp(argv[1], "status"))) {
-        fprintf(stderr, "usage: aif-push status | deactivate --confirm\n");
+        fprintf(stderr, "usage: aif-push status | deactivate --confirm | reconnect\n");
         return 1;
     }
     if (!load()) {

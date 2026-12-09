@@ -27,7 +27,8 @@ Apple's activation service isn't reported down.
 
 ### FaceTime switch
 FaceTime isn't supported yet, and turning it on can stop iMessage for the same Apple ID. While iMessage runs through
-AppleIDFix Classic the FaceTime switch stays off.
+AppleIDFix Classic the FaceTime switch stays off, and on devices without phone service the FaceTime sign-in page
+doesn't sign in.
 
 ### Certificates
 Adds the root certificates iOS 6 is missing for today's Apple servers. They are removed again when the package is removed.
@@ -38,7 +39,10 @@ Settings › AppleIDFix Classic:
 - **Enabled** (on) and **Log only** (off, writes a log and changes nothing)
 - **Sign-in service** URL, empty = public service
 - **Verification code**: a window asks for it, or append it to the password
-- **Apple Push**: state of Apple Push, with the repair button when it is broken
+- **Apple Push**: state of Apple Push, with the repair button when it is broken, or a button that restarts Apple
+  Push and iMessage when it is fine
+- **Status**: whether the sign-in service is running and whether Apple reports a problem with its own services
+  (from status.classicproject.app)
 - **Services**: iCloud, iMessage, Game Center, App Store, each on its own
 
 ## Compatibility

@@ -906,23 +906,52 @@ static BOOL aifNoSIM(void) {
 @interface CNFRegSettingsController : NSObject
 - (void)reloadSpecifierID:(NSString *)i;
 @end
+@interface CNFRegController : NSObject
+- (NSInteger)serviceType;
+@end
+@interface CNFRegSignInController : NSObject
+- (CNFRegController *)regController;
+@end
 
-%group FTSettings
-%hook CNFRegSettingsController
-- (void)setFaceTimeEnabled:(id)v specifier:(id)spec animated:(BOOL)anim {
-    if (![v respondsToSelector:@selector(boolValue)] || ![v boolValue] || !active(@"ids")
-        || ![g_prefsBool(@"blockFaceTime", @YES) boolValue]) {
-        %orig;
-        return;
-    }
-    AIFLog(@"facetime: switch turned on, kept off");
+static BOOL aifKeepFaceTimeOff(void) {
+    return active(@"ids") && [g_prefsBool(@"blockFaceTime", @YES) boolValue];
+}
+
+static void aifFaceTimeAlert(void) {
     Class AV = NSClassFromString(@"UIAlertView");
     id<AIFAlertish> a = [[AV alloc] initWithTitle:@"FaceTime"
                                          message:@"AppleIDFix Classic doesn't support FaceTime yet. Turning it on can stop "
                                                  @"iMessage for your Apple ID, so it stays off for now."
                                         delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
     [a show];
+}
+
+%group FTSettings
+%hook CNFRegSettingsController
+- (void)setFaceTimeEnabled:(id)v specifier:(id)spec animated:(BOOL)anim {
+    if (![v respondsToSelector:@selector(boolValue)] || ![v boolValue] || !aifKeepFaceTimeOff()) {
+        %orig;
+        return;
+    }
+    AIFLog(@"facetime: switch turned on, kept off");
+    aifFaceTimeAlert();
     if ([self respondsToSelector:@selector(reloadSpecifierID:)]) [self reloadSpecifierID:@"FACETIME_ENABLED_ID"];
+}
+%end
+
+// devices without phone service (no SIM, iPod) get an apple id sign-in page for facetime instead of the switch.
+// imessage uses the same controller with service type 1 (CKSettingsMessagesController: controllerForServiceType:1)
+%hook CNFRegSignInController
+- (void)signInTapped:(id)sender {
+    CNFRegController *rc = [self respondsToSelector:@selector(regController)] ? [self regController] : nil;
+    NSInteger t = [rc respondsToSelector:@selector(serviceType)] ? [rc serviceType] : -1;
+    AIFLog(@"reg sign-in tapped, service type %ld", (long)t);
+    if (t != 1 && t != -1 && aifKeepFaceTimeOff()) {
+        AIFLog(@"facetime: sign-in refused");
+        aifFaceTimeAlert();
+        return;
+    }
+    %orig;
 }
 %end
 %end

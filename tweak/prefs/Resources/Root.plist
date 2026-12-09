@@ -69,6 +69,46 @@
 			<string>Repair Apple Push…</string>
 		</dict>
 		<dict>
+			<key>action</key>
+			<string>reconnectPush:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>id</key>
+			<string>pushReconnect</string>
+			<key>label</key>
+			<string>Reconnect iMessage</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>From status.classicproject.app. The sign-in service is only needed while you sign in. When Apple's own servers have a problem, AppleIDFix Classic can't fix it.</string>
+			<key>id</key>
+			<string>statusGroup</string>
+			<key>label</key>
+			<string>Status</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>get</key>
+			<string>signinStatus:</string>
+			<key>id</key>
+			<string>statusSignin</string>
+			<key>label</key>
+			<string>Sign-In Service</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>get</key>
+			<string>appleStatus:</string>
+			<key>id</key>
+			<string>statusApple</string>
+			<key>label</key>
+			<string>Apple</string>
+		</dict>
+		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
