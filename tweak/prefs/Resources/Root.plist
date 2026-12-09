@@ -43,6 +43,34 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
+			<key>id</key>
+			<string>pushGroup</string>
+			<key>label</key>
+			<string>Apple Push</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>get</key>
+			<string>pushStatus:</string>
+			<key>id</key>
+			<string>pushStatus</string>
+			<key>label</key>
+			<string>Apple Push</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>repairPush:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>id</key>
+			<string>pushRepair</string>
+			<key>label</key>
+			<string>Repair Apple Push…</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
 			<key>footerText</key>
 			<string>Address of the sign-in service (anisette). Leave empty to use the public service. Only change this if you run your own.</string>
 			<key>label</key>

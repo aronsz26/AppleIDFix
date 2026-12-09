@@ -156,6 +156,17 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
     for (NSString *k in d) [kinds addObject:[NSString stringWithFormat:@"%@:%@%lu", k, NSStringFromClass([d[k] class]),
         (unsigned long)([d[k] respondsToSelector:@selector(length)] ? [d[k] length] : 0)]];
     AIFLog(@"   req fields %@", [kinds componentsJoinedByString:@" "]);
+    // per delegate: which parameters ios sends (names + kind/size, no values)
+    if ([d[@"delegates"] isKindOfClass:[NSDictionary class]])
+        for (NSString *dk in d[@"delegates"]) {
+            id dv = d[@"delegates"][dk];
+            NSMutableArray *pk = [NSMutableArray array];
+            if ([dv isKindOfClass:[NSDictionary class]])
+                for (NSString *k in dv) [pk addObject:[NSString stringWithFormat:@"%@:%@%lu", k, NSStringFromClass([dv[k] class]),
+                    (unsigned long)([dv[k] respondsToSelector:@selector(length)] ? [dv[k] length] : 0)]];
+            AIFLog(@"   delegate %@ params %@", dk, pk.count ? [pk componentsJoinedByString:@" "] : @"(none)");
+        }
+    AIFLog(@"   req headers %@", [[[[m allHTTPHeaderFields] allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]);
     if (!active(@"icloud") || !u || !p) return;
     NSString *pet = AIFPetFor(u, p);
     if (!pet) { deadEnd(m, what); return; }
@@ -346,6 +357,9 @@ static NSData *aifFilterAuthResponse(NSData *data, NSDictionary **summary) {
 // apple wants the 2fa code: ipatool sees failureType "" + MZFinance.BadLogin.Configurator_message; with
 // the iOS 6 client the first answer was failureType -5000 + "Check the account information you entered
 // and try again." while the code already appeared on the other device (8.12. 21:07). no token either way.
+// last native/fast request went out with a sap signature? unsigned ones get -5000 and apple sends no code
+static BOOL g_storeSigned;
+
 static BOOL aifLooksLike2FA(NSDictionary *r) {
     if (!r || [r[@"token"] boolValue] || r[@"empty"]) return NO;
     NSString *ft = r[@"failureType"], *cm = [r[@"customerMessage"] lowercaseString];
@@ -401,6 +415,10 @@ static BOOL aifEndsWithCode(NSString *pw) {
     NSDictionary *r = objc_getAssociatedObject(self, &kAIFStoreResp);
     if (ok || !r || !active(@"store") || ![g_prefsBool(@"store2FAPrompt", @YES) boolValue] || !aifLooksLike2FA(r))
         return ok;
+    if (!g_storeSigned) {
+        AIFLog(@"store 2fa: request was not signed, apple sends no code -> not asking");
+        return ok;
+    }
     id sr = [self signInResponse];
     NSString *pw = [sr respondsToSelector:@selector(password)] ? [sr password] : nil;
     if (!pw.length || aifEndsWithCode(pw)) {
@@ -500,6 +518,7 @@ static NSString *aifSapSign(NSData *body) {
             AIFLog(@"store: could not sign request (body %lu)", (unsigned long)m.HTTPBody.length);
         }
     }
+    if (nativeFast) g_storeSigned = sig.length > 0;
     AIFLog(@"store willSendRequest %@%@ sap-sig %@ (len %lu)", m.URL.host, m.URL.path,
         sig.length ? @"yes" : @"no", (unsigned long)sig.length);
 }
@@ -589,7 +608,49 @@ static BOOL aifAcceptDamaged(id cert, NSString *what) {
     return tls && on;
 }
 
+// iOS 6's EV root list (Security.framework/EVRoots.plist) has no DigiCert G2/G3, so apple's EV certs
+// of today never count as EV and the store gives up with "Invalid EV trust" (-1012, "Cannot connect").
+// only then: EV when iOS' own check accepts the chain, the leaf is *.apple.com or *.mzstatic.com (apple's
+// static host, sap cert), the issuer is apple's
+// "Apple Public EV Server ..." ca and the root is exactly DigiCert G2 or G3 (sha-1, roots/roots_data.h).
+static const uint8_t kAIFEVRoots[2][CC_SHA1_DIGEST_LENGTH] = {
+    {0xdf,0x3c,0x24,0xf9,0xbf,0xd6,0x66,0x76,0x1b,0x26,0x80,0x73,0xfe,0x06,0xd1,0xcc,0x8d,0x4f,0x82,0xa4},
+    {0x7e,0x04,0xde,0x89,0x6a,0x3e,0x66,0x6d,0x00,0xe6,0x87,0xd3,0x3f,0xfa,0xd9,0x3b,0xe8,0x3d,0x34,0x9e},
+};
+
+static BOOL aifAppleEVChain(SecTrustRef trust) {
+    SecTrustResultType r = 0;
+    if (!trust || SecTrustEvaluate(trust, &r) != errSecSuccess ||
+        (r != kSecTrustResultProceed && r != kSecTrustResultUnspecified)) {
+        AIFLog(@"store tls: chain not trusted (%d)", (int)r);
+        return NO;
+    }
+    CFIndex n = SecTrustGetCertificateCount(trust);
+    if (n < 3) { AIFLog(@"store tls: chain too short (%ld)", (long)n); return NO; }
+    NSString *leaf = CFBridgingRelease(SecCertificateCopySubjectSummary(SecTrustGetCertificateAtIndex(trust, 0)));
+    NSString *ca = CFBridgingRelease(SecCertificateCopySubjectSummary(SecTrustGetCertificateAtIndex(trust, 1)));
+    NSData *root = CFBridgingRelease(SecCertificateCopyData(SecTrustGetCertificateAtIndex(trust, n - 1)));
+    uint8_t h[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(root.bytes, (CC_LONG)root.length, h);
+    BOOL digicert = !memcmp(h, kAIFEVRoots[0], sizeof h) || !memcmp(h, kAIFEVRoots[1], sizeof h);
+    NSString *l = leaf.lowercaseString;
+    BOOL apple = [l isEqualToString:@"apple.com"] || [l hasSuffix:@".apple.com"] || [l hasSuffix:@".mzstatic.com"];
+    BOOL appleEV = [ca hasPrefix:@"Apple Public EV Server"];
+    AIFLog(@"store tls: '%@' via '%@', digicert root %d", leaf, ca, digicert);
+    return digicert && apple && appleEV;
+}
+
 %group StoreBag
+
+%hook ISURLOperation
+- (BOOL)_isTrustExtendedValidation:(SecTrustRef)trust {
+    BOOL ok = %orig;
+    if (ok || !aifBagFixOn()) return ok;
+    BOOL ev = aifAppleEVChain(trust);
+    AIFLog(@"store tls: no EV for iOS 6, apple EV chain %d -> %@", ev, ev ? @"accept" : @"reject");
+    return ev;
+}
+%end
 
 %hook ISLoadURLBagOperation
 - (void)operation:(id)op finishedWithOutput:(id)output {
@@ -675,6 +736,197 @@ static NSString *aifCompact(id o) {
 
 %end
 
+// store front page: apple's shared store css now keys the swoosh rows ("see all" on the right, apps side
+// by side) on a lang-ltr / lang-rtl class that only the iOS 7 start script sets. iOS 6's own script
+// (dv6-storefront-p6bootstrap.js, k6 on ipad) never does, so featured shows one app per row. a small url
+// protocol in the store apps loads apple's dv6 script unchanged and puts a line in front that sets the
+// class. buttons and everything else stay iOS 6. pref storeFrontFix, default on.
+// NSURLProtocol, NSURLConnection & co. are in CFNetwork in the 9.3 sdk but in Foundation on iOS 6, so
+// nothing here names them directly: class made at runtime, everything else by name.
+static NSString *const kAIFFrontMark = @"com.aronsz26.appleidfix.front";
+static char kAIFFrontConn, kAIFFrontPrefix;
+
+// debug (pref storeFrontDebug, default off): also put an error catcher in front. js errors come back as
+// requests to aif-log.invalid, which the protocol answers itself and logs.
+static NSString *const kAIFFrontLogHost = @"aif-log.invalid";
+static BOOL aifFrontDebug(void) {
+    return [g_prefsBool(@"storeFrontDebug", @NO) boolValue];
+}
+
+static BOOL aifFrontOn(void) {
+    return active(@"store") && [g_prefsBool(@"storeFrontFix", @YES) boolValue];
+}
+
+static BOOL aifIsFrontScript(NSURL *u) {
+    NSString *h = u.host.lowercaseString, *leaf = u.lastPathComponent;
+    if (!([h isEqualToString:@"apple.com"] || [h hasSuffix:@".apple.com"] || [h hasSuffix:@".mzstatic.com"])) return NO;
+    return [leaf isEqualToString:@"dv6-storefront-p6bootstrap.js"] || [leaf isEqualToString:@"dv6-storefront-k6bootstrap.js"];
+}
+
+static NSString *const kAIFFrontShim =
+    @";(function(){function f(){var b=document.body,l;if(!b||/\\blang-(ltr|rtl)\\b/.test(b.className))return;"
+    "l=(document.documentElement.lang||navigator.language||'').toLowerCase();"
+    "b.classList.add(/^(ar|he|iw|fa|ur)/.test(l)?'lang-rtl':'lang-ltr')}"
+    "f();document.addEventListener('DOMContentLoaded',f,!1);window.addEventListener('load',f,!1)})();\n";
+
+static BOOL front_canInit(id cls, SEL _cmd, NSURLRequest *req) {
+    if ([NSClassFromString(@"NSURLProtocol") propertyForKey:kAIFFrontMark inRequest:req]) return NO;
+    if (aifFrontDebug() && [req.URL.host isEqualToString:kAIFFrontLogHost]) return YES;
+    return aifIsFrontScript(req.URL) && aifFrontOn();
+}
+
+static NSURLRequest *front_canonical(id cls, SEL _cmd, NSURLRequest *req) {
+    return req;
+}
+
+static void front_start(id self, SEL _cmd) {
+    NSURLRequest *req = [self request];
+    if ([req.URL.host isEqualToString:kAIFFrontLogHost]) {
+        AIFLog(@"store js: %@", [req.URL.query stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding]);
+        id r = [[NSClassFromString(@"NSHTTPURLResponse") alloc] initWithURL:req.URL statusCode:204 HTTPVersion:@"HTTP/1.1" headerFields:@{}];
+        [[self client] URLProtocol:self didReceiveResponse:r cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        [[self client] URLProtocolDidFinishLoading:self];
+        return;
+    }
+    objc_setAssociatedObject(self, &kAIFFrontPrefix, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    id m = [req mutableCopy];
+    [NSClassFromString(@"NSURLProtocol") setProperty:@YES forKey:kAIFFrontMark inRequest:m];
+    AIFLog(@"store front: %@ with lang class", req.URL.lastPathComponent);
+    id c = [[NSClassFromString(@"NSURLConnection") alloc] initWithRequest:m delegate:self startImmediately:YES];
+    objc_setAssociatedObject(self, &kAIFFrontConn, c, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void front_stop(id self, SEL _cmd) {
+    [objc_getAssociatedObject(self, &kAIFFrontConn) cancel];
+    objc_setAssociatedObject(self, &kAIFFrontConn, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// the body arrives decoded and gets a prefix, so drop length + encoding
+static void front_response(id self, SEL _cmd, id conn, NSURLResponse *r) {
+    Class http = NSClassFromString(@"NSHTTPURLResponse");
+    if ([r isKindOfClass:http]) {
+        NSMutableDictionary *hd = [[(NSHTTPURLResponse *)r allHeaderFields] mutableCopy];
+        for (NSString *k in hd.allKeys)
+            if ([k caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame || [k caseInsensitiveCompare:@"Content-Encoding"] == NSOrderedSame)
+                [hd removeObjectForKey:k];
+        AIFLog(@"store front: script %ld", (long)[(NSHTTPURLResponse *)r statusCode]);
+        r = [[http alloc] initWithURL:[[self request] URL] statusCode:[(NSHTTPURLResponse *)r statusCode]
+                          HTTPVersion:@"HTTP/1.1" headerFields:hd];
+    }
+    [[self client] URLProtocol:self didReceiveResponse:r cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    if (objc_getAssociatedObject(self, &kAIFFrontPrefix)) {
+        objc_setAssociatedObject(self, &kAIFFrontPrefix, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSString *js = kAIFFrontShim;
+        if (aifFrontDebug())
+            js = [@"window.onerror=function(m,u,l){try{(new Image).src='https://aif-log.invalid/?'+"
+                "encodeURIComponent(m+' @'+u+':'+l)}catch(x){}};\n" stringByAppendingString:js];
+        [[self client] URLProtocol:self didLoadData:[js dataUsingEncoding:NSUTF8StringEncoding]];
+    }
+}
+
+static void front_data(id self, SEL _cmd, id conn, NSData *d) {
+    [[self client] URLProtocol:self didLoadData:d];
+}
+
+static void front_done(id self, SEL _cmd, id conn) {
+    [[self client] URLProtocolDidFinishLoading:self];
+    objc_setAssociatedObject(self, &kAIFFrontConn, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void front_fail(id self, SEL _cmd, id conn, NSError *e) {
+    AIFLog(@"store front: script failed %@ %ld", e.domain, (long)e.code);
+    [[self client] URLProtocol:self didFailWithError:e];
+    objc_setAssociatedObject(self, &kAIFFrontConn, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void installStoreFront(void) {
+    static BOOL done;
+    Class base = NSClassFromString(@"NSURLProtocol");
+    if (done || !base || !NSClassFromString(@"NSURLConnection")) return;
+    done = YES;
+    Class c = objc_allocateClassPair(base, "AIFStoreFrontProtocol", 0);
+    if (!c) return;
+    Class meta = object_getClass(c);
+    class_addMethod(meta, @selector(canInitWithRequest:), (IMP)front_canInit, "c@:@");
+    class_addMethod(meta, @selector(canonicalRequestForRequest:), (IMP)front_canonical, "@@:@");
+    class_addMethod(c, @selector(startLoading), (IMP)front_start, "v@:");
+    class_addMethod(c, @selector(stopLoading), (IMP)front_stop, "v@:");
+    class_addMethod(c, @selector(connection:didReceiveResponse:), (IMP)front_response, "v@:@@");
+    class_addMethod(c, @selector(connection:didReceiveData:), (IMP)front_data, "v@:@@");
+    class_addMethod(c, @selector(connectionDidFinishLoading:), (IMP)front_done, "v@:@");
+    class_addMethod(c, @selector(connection:didFailWithError:), (IMP)front_fail, "v@:@@");
+    objc_registerClassPair(c);
+    [base registerClass:c];
+    AIFLog(@"store front: url protocol on %d", aifFrontOn());
+}
+
+// iPhone without a SIM never gets a phone-number imessage account, and with no account the switch in
+// settings flips straight back (iOS waits for the SIM). an iPod gets the apple id sign-in instead. so only
+// while the switch is turned on and CoreTelephony says no SIM is in, settings hears "no sms device" and
+// offers the sign-in. pref idsNoSIM, default on.
+static BOOL g_msgsNoSIM;
+
+static BOOL aifNoSIM(void) {
+    CFStringRef (*status)(void) = (CFStringRef (*)(void))dlsym(RTLD_DEFAULT, "CTSIMSupportGetSIMStatus");
+    CFStringRef *notIn = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusNotInserted");
+    if (!status || !notIn || !*notIn) return NO;
+    CFStringRef st = status();
+    return st && CFEqual(st, *notIn);
+}
+
+%group MsgSettings
+%hook CKSettingsMessagesController
+- (void)setMadridEnabled:(id)v specifier:(id)spec {
+    g_msgsNoSIM = [v boolValue] && active(@"ids") && [g_prefsBool(@"idsNoSIM", @YES) boolValue] && aifNoSIM();
+    if (g_msgsNoSIM) AIFLog(@"messages: no sim, offering the apple id sign-in");
+    %orig;
+    g_msgsNoSIM = NO;
+}
+- (BOOL)_isSMSDevice {
+    return g_msgsNoSIM ? NO : %orig;
+}
+%end
+%end
+
+// UIAlertView by name (UIKit is looked up at runtime, the dylib also runs in daemons)
+@protocol AIFAlertish
+- (id)initWithTitle:(NSString *)t message:(NSString *)m delegate:(id)d cancelButtonTitle:(NSString *)c otherButtonTitles:(NSString *)o, ...;
+- (void)setAlertViewStyle:(NSInteger)st;
+- (id)textFieldAtIndex:(NSInteger)i;
+- (NSInteger)cancelButtonIndex;
+- (void)show;
+- (void)setKeyboardType:(NSInteger)k;
+- (void)setPlaceholder:(NSString *)p;
+- (NSString *)text;
+@end
+
+// facetime isn't supported yet. registering it pushed imessage out on the iPhone 5 and left that apple id at
+// 5092 for imessage. so the facetime switch in settings stays off while ids is active. pref blockFaceTime,
+// default on. the plain setter calls the animated one.
+@interface CNFRegSettingsController : NSObject
+- (void)reloadSpecifierID:(NSString *)i;
+@end
+
+%group FTSettings
+%hook CNFRegSettingsController
+- (void)setFaceTimeEnabled:(id)v specifier:(id)spec animated:(BOOL)anim {
+    if (![v respondsToSelector:@selector(boolValue)] || ![v boolValue] || !active(@"ids")
+        || ![g_prefsBool(@"blockFaceTime", @YES) boolValue]) {
+        %orig;
+        return;
+    }
+    AIFLog(@"facetime: switch turned on, kept off");
+    Class AV = NSClassFromString(@"UIAlertView");
+    id<AIFAlertish> a = [[AV alloc] initWithTitle:@"FaceTime"
+                                         message:@"AppleIDFix Classic doesn't support FaceTime yet. Turning it on can stop "
+                                                 @"iMessage for your Apple ID, so it stays off for now."
+                                        delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
+    [a show];
+    if ([self respondsToSelector:@selector(reloadSpecifierID:)]) [self reloadSpecifierID:@"FACETIME_ENABLED_ID"];
+}
+%end
+%end
+
 // imagent (IMFoundation, _IMLog*) and apsd (CommonUtilities, _CUTLog*) have their own verbose log:
 // push token, courier, absinthe, registration. both can be forced on and to stdout, so point
 // stdout at a file. pref imLog, default off (turn on to debug).
@@ -718,7 +970,7 @@ static void initBag(void) {
 // iOS 6's own store debug log (SSDebugLog in StoreServices) is off by default. while we look at the
 // store sign-in, route it into our log: bag loading, which url is used, signing, errors. the original
 // is not called (it would print nothing at the default level anyway). lines that mention a password
-// or token are dropped. pref storeDebugLog, default off (turn on to debug), itunesstored only.
+// or token are dropped. pref storeDebugLog, default off (turn on to debug). itunesstored + store apps.
 static void aif_SSDebugLog(int level, NSString *fmt, ...) {
     if (![fmt isKindOfClass:[NSString class]]) return;
     va_list ap;
@@ -796,6 +1048,10 @@ static void tryInit(void) {
     if (!aa && objc_getClass("AARequest")) { aa = YES; %init(AA); AIFLog(@"hooked AppleAccount"); }
     if (!ids && objc_getClass("IMDAppleIDRegistrationCenter") && objc_getClass("FTProfileAuthenticationMessage")) { ids = YES; %init(IDS); AIFLog(@"hooked IDS"); }
     if (!gk && objc_getClass("GKClientProxy")) { gk = YES; %init(GK); AIFLog(@"hooked gamed"); }
+    static BOOL ms;
+    if (!ms && objc_getClass("CKSettingsMessagesController")) { ms = YES; %init(MsgSettings); AIFLog(@"hooked messages settings"); }
+    static BOOL ft;
+    if (!ft && objc_getClass("CNFRegSettingsController")) { ft = YES; %init(FTSettings); AIFLog(@"hooked facetime settings"); }
     initBag();
     initStoreBag();
     if (!st && objc_getClass("AuthenticateAttemptOperation")) {
@@ -817,6 +1073,9 @@ static void addImageStoreBagOnly(const struct mach_header *mh, intptr_t slide) {
         sc = YES;
         %init(StoreCaps);
         AIFLog(@"hooked store capabilities");
+        // the store apps load the bag themselves, their errors only show up here
+        hookStoreDebugLog();
+        installStoreFront();
     }
 }
 
@@ -827,16 +1086,6 @@ static void addImage(const struct mach_header *mh, intptr_t slide) {
 // --- SpringBoard: shows the 2fa code prompt for sandboxed daemons (see askViaSpringBoard) ---
 // UIKit is looked up at runtime: the dylib is also loaded into daemons (apsd, imagent, gamed) and must
 // not pull UIKit in there.
-@protocol AIFAlertish
-- (id)initWithTitle:(NSString *)t message:(NSString *)m delegate:(id)d cancelButtonTitle:(NSString *)c otherButtonTitles:(NSString *)o, ...;
-- (void)setAlertViewStyle:(NSInteger)st;
-- (id)textFieldAtIndex:(NSInteger)i;
-- (NSInteger)cancelButtonIndex;
-- (void)show;
-- (void)setKeyboardType:(NSInteger)k;
-- (void)setPlaceholder:(NSString *)p;
-- (NSString *)text;
-@end
 
 @interface AIFAsk : NSObject
 @property (nonatomic, copy) NSString *rid;

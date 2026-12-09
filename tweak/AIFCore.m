@@ -108,9 +108,10 @@ NSDictionary *AIFAnisette(void) {
 void AIFDecorate(NSMutableURLRequest *r) {
     NSDictionary *an = AIFAnisette();
     if (!an) { AIFLog(@"no anisette for %@", r.URL.host); return; }
-    // keepClientInfo: leave the device's own X-MMe-Client-Info (iPhone) instead of the windows one.
-    // setup.icloud.com seems to choke on the mismatch; gsa.apple.com we reach directly, not here.
-    BOOL keepCI = [[NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/" AIF_DOMAIN ".plist"][@"keepDeviceClientInfo"] ?: @YES boolValue];
+    // the windows anisette needs the windows X-MMe-Client-Info next to it: with the device's own iPhone
+    // one loginDelegates answers status 1 ("try again later") and imessage never gets its token.
+    // pref keepDeviceClientInfo (default off) keeps the iPhone one, only for debugging.
+    BOOL keepCI = [[NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/" AIF_DOMAIN ".plist"][@"keepDeviceClientInfo"] ?: @NO boolValue];
     for (NSString *k in an) {
         if (keepCI && [k caseInsensitiveCompare:@"X-MMe-Client-Info"] == NSOrderedSame &&
             [r valueForHTTPHeaderField:@"X-MMe-Client-Info"].length)

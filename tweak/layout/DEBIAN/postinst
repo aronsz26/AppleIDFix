@@ -3,6 +3,15 @@
 /usr/libexec/aif-roots add || true
 chown _securityd /var/Keychains/TrustStore.sqlite3 2>/dev/null || true
 killall -9 securityd 2>/dev/null || true
+# push repair helper runs from settings (mobile), backs up root-only files
+chown root:wheel /usr/libexec/aif-push && chmod 4755 /usr/libexec/aif-push
 # the tweak is active right after installing: make the prefs with a device id for the public anisette
 /usr/libexec/aif-roots prefs-init || true
+# daemons that were already running don't have the tweak yet. they come back on demand
+# (launchctl fails after a tethered boot, so kill -9)
+for p in itunesstored accountsd imagent gamed apsd Preferences AppStore MobileStore; do
+  killall -9 "$p" 2>/dev/null || true
+done
+# springboard shows the code window for gamed: ask cydia for a respring
+[ -n "$CYDIA" ] && eval "echo finish:respring >&${CYDIA%% *}" 2>/dev/null
 exit 0

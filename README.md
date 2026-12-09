@@ -10,7 +10,24 @@ iOS 6 sends your plain password to Apple, which Apple no longer accepts from old
 ### App Store
 - Signing in works again, also with two-factor codes.
 - Apps you got before can be downloaded from Purchased. If the newest version needs a newer iOS, Apple offers the last version that still runs on the device.
-- Fixes "Cannot connect to iTunes Store", caused by a broken certificate in Apple's store settings file.
+- Fixes "Cannot connect to iTunes Store". Apple's store settings file comes with a broken certificate, and Apple's
+  servers use certificates iOS 6 doesn't treat as extended validation.
+- The front page shows its rows of apps again instead of one app per line.
+
+### iMessage on iPhones without a SIM
+iOS 6 only offers the Apple ID sign-in for iMessage on devices without phone service. On an iPhone without a SIM card
+the switch just flipped back. AppleIDFix Classic offers the Apple ID sign-in there.
+
+### Apple Push repair
+iMessage needs Apple Push, and Apple Push needs the device's activation key. Devices that were restored with old
+activation files often have the activation record but not the key, so iMessage can't connect. Settings shows the
+Apple Push state, and if it is broken a button saves the activation files and deactivates the iPhone. iOS then
+activates it again by itself within a few seconds and gets a new key. Before deactivating, the button checks that
+Apple's activation service isn't reported down.
+
+### FaceTime switch
+FaceTime isn't supported yet, and turning it on can stop iMessage for the same Apple ID. While iMessage runs through
+AppleIDFix Classic the FaceTime switch stays off.
 
 ### Certificates
 Adds the root certificates iOS 6 is missing for today's Apple servers. They are removed again when the package is removed.
@@ -21,11 +38,13 @@ Settings › AppleIDFix Classic:
 - **Enabled** (on) and **Log only** (off, writes a log and changes nothing)
 - **Sign-in service** URL, empty = public service
 - **Verification code**: a window asks for it, or append it to the password
+- **Apple Push**: state of Apple Push, with the repair button when it is broken
 - **Services**: iCloud, iMessage, Game Center, App Store, each on its own
 
 ## Compatibility
 
-Made for iOS 6.0 to 6.1.6, tested on an iPhone 5 with iOS 6.1.4. Needs Cydia Substrate and PreferenceLoader.
+Made for iOS 6.0 to 6.1.6. Tested on an iPhone 3GS with iOS 6.1.6, an iPhone 4S with iOS 6.1.3 and an iPhone 5 with
+iOS 6.1.4. Needs Cydia Substrate and PreferenceLoader.
 
 ## Installation
 
@@ -33,7 +52,9 @@ From the Classic Project Cydia source once it is out, or build the package yours
 
 ## Known limitations
 
-- FaceTime doesn't work yet. Leave it off, turning it on can stop iMessage on the same Apple ID.
+- FaceTime doesn't work yet (the switch stays off, see above).
+- Signing out of iMessage in Settings doesn't work yet.
+- When Apple's own servers are down, AppleIDFix Classic can't help. Apple's System Status page shows it.
 - Settings may keep showing "Waiting for activation…" under iMessage while iMessage works.
 - Buying paid apps and codes by text message are not tested yet.
 - Apps that never had a version for iOS 6 can't be downloaded.
@@ -51,7 +72,8 @@ make mocktest    # login-test against a local fake server
 The tweak is built with Theos over ssh on a Linux box with an armv7 toolchain (`~/toolchains/bin/ios-clang`) and the iOS 9.3 armv7 SDK (`~/builds/sdk/iPhoneOS9.3-armv7.sdk`):
 
 ```
-BUILD_HOST=myhost tweak/build.sh
+BUILD_HOST=myhost tweak/build.sh            # debug build
+BUILD_HOST=myhost tweak/build.sh release    # without +debug
 ```
 
 ## How it works
@@ -59,6 +81,8 @@ BUILD_HOST=myhost tweak/build.sh
 - `lib/gsa` is a small GrandSlam client in C (SRP-6a, two-factor, tokens) on top of mbedTLS.
 - Apple wants device data called anisette with every GrandSlam sign-in, which iOS 6 can't make. The tweak gets it from a sign-in service, using a random ID made up for the device. The service never sees the Apple ID, password or codes. Those go from the iPhone straight to Apple.
 - The tweak hooks the places where iOS 6 is about to send the password (accountsd and Settings, `loginDelegates` on setup.icloud.com, imagent, gamed), signs in with GrandSlam and puts the token in.
+- Apple Push: a small helper (`aif-push`) asks lockdownd for the activation identity the same way apsd does and,
+  only when it is missing, backs up the activation files and deactivates through lockdownd.
 - For the App Store the sign-in goes to Apple's current endpoint and the device signs the request itself with its own FairPlay. The store settings file is only accepted without a valid certificate when it came from apple.com over verified HTTPS.
 
 ## License

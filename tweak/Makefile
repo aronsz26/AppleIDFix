@@ -18,5 +18,5 @@ AppleIDFix_LDFLAGS = $(foreach f,memset memcpy memmove memcmp memchr memccpy bze
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
-SUBPROJECTS += prefs roots
+SUBPROJECTS += prefs roots push
 include $(THEOS_MAKE_PATH)/aggregate.mk

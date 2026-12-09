@@ -10,5 +10,6 @@ AppleIDFixPrefs_INSTALL_PATH = /Library/PreferenceBundles
 AppleIDFixPrefs_FRAMEWORKS = UIKit
 AppleIDFixPrefs_PRIVATE_FRAMEWORKS = Preferences
 AppleIDFixPrefs_CFLAGS = -fobjc-arc
+AppleIDFixPrefs_LDFLAGS = $(foreach f,memset memcpy memmove,-Wl,-U,_$(f))
 
 include $(THEOS_MAKE_PATH)/bundle.mk
