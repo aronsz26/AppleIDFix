@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+# Source available, see LICENSE: read only, no copying or changing without permission.
 # builds the tweak over ssh on a linux box with theos + an armv7 toolchain (iOS 6 target).
 # host: BUILD_HOST or the first line of tweak/.build-host. "./build.sh release" builds without +debug (FINALPACKAGE)
 set -e

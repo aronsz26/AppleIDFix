@@ -1,3 +1,5 @@
+// Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+// Source available, see LICENSE: read only, no copying or changing without permission.
 // login-test: walks through the apple id login step by step.
 // without --live nothing goes to apple: it stops right before the first request.
 //   login-test                         dry run (anisette + build the first gsa request, then stop)

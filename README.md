@@ -53,8 +53,8 @@ iOS 6.1.4. Needs Cydia Substrate and PreferenceLoader.
 
 ## Installation
 
-Add the Classic Project Cydia source `http://cydia.classicproject.app/` and install AppleIDFix Classic, or build the
-package yourself (see below). The current version is 1.0 beta 1.
+Add the Classic Project Cydia source `http://cydia.classicproject.app/` and install AppleIDFix Classic.
+The current version is 1.0 beta 1.
 
 ## Known limitations
 
@@ -81,6 +81,8 @@ BUILD_HOST=myhost tweak/build.sh            # debug build
 BUILD_HOST=myhost tweak/build.sh release    # without +debug
 ```
 
+The code is here to read and check; building and sharing your own version needs permission, see [LICENSE](LICENSE).
+
 ## How it works
 
 - `lib/gsa` is a small GrandSlam client in C (SRP-6a, two-factor, tokens) on top of mbedTLS.
@@ -92,6 +94,10 @@ BUILD_HOST=myhost tweak/build.sh release    # without +debug
 
 ## License
 
-GPL-3.0, see [LICENSE](LICENSE). Uses mbedTLS (Apache-2.0), fetched at build time.
+Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+
+AppleIDFix Classic is **source available**, not open source. The code is public so you can check what it does with your Apple ID and your data. You may read it and report bugs, and use the official builds from http://cydia.classicproject.app on your own devices. You may not copy it into other projects, change it, or build and share your own version without written permission. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Uses Mbed TLS (Apache-2.0), fetched at build time.
 
 AppleIDFix Classic is not affiliated with, endorsed by or connected to Apple Inc.

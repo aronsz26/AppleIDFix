@@ -1,3 +1,5 @@
+// Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+// Source available, see LICENSE: read only, no copying or changing without permission.
 // unit tests, no network. run: make test
 #include <stdio.h>
 #include <stdlib.h>

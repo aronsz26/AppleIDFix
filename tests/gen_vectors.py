@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+# Source available, see LICENSE: read only, no copying or changing without permission.
 # writes tests/vectors.h from srp_ref.py (python side is the reference, C has to match)
 import os, sys
 sys.path.insert(0, os.path.dirname(__file__))

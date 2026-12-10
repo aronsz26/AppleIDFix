@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+# Source available, see LICENSE: read only, no copying or changing without permission.
 # fake gsa.apple.com + anisette server for local tests. never talks to apple.
 # usage: mock_gsa.py PORT [--mode none|device|sms] [--proto s2k|s2k_fo] [--bad-m2]
 import argparse, base64, json, os, plistlib, secrets, sys, uuid

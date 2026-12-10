@@ -1,3 +1,5 @@
+# Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+# Source available, see LICENSE: read only, no copying or changing without permission.
 # independent python version of the apple srp flavour, used for test vectors and the mock server
 import hashlib, hmac
 

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+// Source available, see LICENSE: read only, no copying or changing without permission.
 // anisette from a real mac (AOSKit), served like anisette-v3-server's GET /
 // build: ./build.sh   run: ./mac-anisette [--listen 127.0.0.1] [--port 6970] [--once]
 // --once prints one set (values shortened) and exits, nothing is served

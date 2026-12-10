@@ -1,0 +1,21 @@
+AppleIDFix Classic
+Copyright (c) 2026 aronsz26 <https://github.com/aronsz26>
+Copyright (c) 2026 Classic Project <https://classicproject.app>
+https://github.com/aronsz26/AppleIDFix
+
+Source available, all rights reserved. You can read the code, but you
+may not copy, change or redistribute it without written permission.
+See LICENSE.
+
+Code by others
+--------------
+Mbed TLS 3.6.8 (https://github.com/Mbed-TLS/mbedtls)
+Copyright The Mbed TLS Contributors
+Licensed under the Apache License, Version 2.0. It is not part of this
+repository: third_party/fetch-mbedtls.sh downloads it at build time,
+together with its license (third_party/mbedtls/LICENSE). The official
+builds link it in unchanged.
+
+AppleIDFix Classic is not affiliated with, endorsed by or connected to
+Apple Inc. Apple ID, iCloud, iMessage, FaceTime, Game Center and App Store
+are trademarks of Apple Inc.

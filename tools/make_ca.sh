@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+# Source available, see LICENSE: read only, no copying or changing without permission.
 # builds lib/gsa/gsa_ca.h from the mac system roots: apple + digicert (apple hosts) and the cas cloudflare
 # signs our own service with (google trust services, let's encrypt, ssl.com)
 set -e

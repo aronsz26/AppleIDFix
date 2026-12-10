@@ -1,3 +1,5 @@
+// Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+// Source available, see LICENSE: read only, no copying or changing without permission.
 // hooks for the iOS 6 sign-in paths
 // default is trace only: logs what happens, changes nothing until enabled + traceOnly off.
 #import <objc/runtime.h>

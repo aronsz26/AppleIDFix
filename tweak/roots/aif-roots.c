@@ -1,3 +1,5 @@
+// Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+// Source available, see LICENSE: read only, no copying or changing without permission.
 // adds the roots iOS 6 is missing for today's apple and cloudflare servers to the system trust store,
 // the same rows an installed root profile writes. only rows that are not there yet are added, and only
 // those are removed again on uninstall (a root profile the user installed stays untouched).

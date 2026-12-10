@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+# Source available, see LICENSE: read only, no copying or changing without permission.
 # runs login-test against mock_gsa.py in every mode. usage: run_mock.py path/to/login-test
 import os, socket, subprocess, sys, time
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
+# Source available, see LICENSE: read only, no copying or changing without permission.
 # tiny reader for old (iOS 5/6, armv7/armv7s) dyld_shared_cache files
 # usage:
 #   dsc6.py CACHE images [filter]
