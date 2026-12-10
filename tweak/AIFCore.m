@@ -1,4 +1,5 @@
 #import "AIFCore.h"
+#include <sys/stat.h>
 
 #include <CommonCrypto/CommonDigest.h>
 #include <stdio.h>
@@ -24,12 +25,16 @@ extern const CFStringRef kCFUserNotificationTextFieldValuesKey;
 
 static NSDictionary *g_prefs;
 static NSMutableDictionary *g_cache; // key -> @{pet, exp, adsid}
+static NSMutableDictionary *g_bad;   // key -> until (apple said wrong password)
+#define AIF_BAD_PW_WAIT 900
 static dispatch_queue_t g_gsaq;
 
 // sandboxed daemons (gamed) cannot read /var/mobile/Library/Preferences, but they can read their
 // own cache folder. processes that can read the real prefs leave a copy there.
 #define AIF_PREFS_MAIN @"/var/mobile/Library/Preferences/" AIF_DOMAIN ".plist"
 #define AIF_PREFS_GK   @"/var/mobile/Library/Caches/GameKit/" AIF_DOMAIN ".plist"
+
+static id prefsLock(void);
 
 void AIFLoadPrefs(void) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:AIF_PREFS_MAIN];
@@ -54,12 +59,22 @@ void AIFLoadPrefs(void) {
     } else {
         d = [NSDictionary dictionaryWithContentsOfFile:AIF_PREFS_GK];
     }
-    g_prefs = [d copy] ?: @{};
+    NSDictionary *n = [d copy] ?: @{};
+    // reloads come from the darwin notification while other threads read
+    @synchronized(prefsLock()) { g_prefs = n; }
+}
+
+static id prefsLock(void) {
+    static id l;
+    static dispatch_once_t o;
+    dispatch_once(&o, ^{ l = [NSObject new]; });
+    return l;
 }
 
 static id pref(NSString *k, id def) {
-    id v = g_prefs[k];
-    return v ?: def;
+    NSDictionary *p;
+    @synchronized(prefsLock()) { p = g_prefs; }
+    return p[k] ?: def;
 }
 
 // active right after installing: enabled on, "log only" off unless the user changes it
@@ -67,15 +82,34 @@ BOOL AIFEnabled(void) { return [pref(@"enabled", @YES) boolValue]; }
 BOOL AIFTraceOnly(void) { return [pref(@"traceOnly", @NO) boolValue]; }
 BOOL AIFServiceOn(NSString *k) { return [pref([@"svc_" stringByAppendingString:k], @YES) boolValue]; }
 
+// apple ids in the log as a***@domain, people post logs
+NSString *AIFMask(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || !s.length) return s;
+    NSRange at = [s rangeOfString:@"@"];
+    NSString *head = [s substringToIndex:1];
+    return at.location == NSNotFound ? [head stringByAppendingString:@"***"]
+                                     : [NSString stringWithFormat:@"%@***%@", head, [s substringFromIndex:at.location]];
+}
+
 void AIFLog(NSString *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSLog(@"[AppleIDFix] %@", s);
-    // no usb syslog on the test phone, so also append to a file (sandboxed daemons may not get there)
-    FILE *f = fopen("/var/mobile/Library/Logs/AppleIDFix.log", "a");
-    if (!f) f = fopen("/var/mobile/Library/Caches/GameKit/AppleIDFix.log", "a");
+    // no usb syslog on the test phone, so also append to a file (sandboxed daemons may not get there).
+    // capped: past 512 KB the file becomes .old and a new one starts
+    const char *paths[] = {"/var/mobile/Library/Logs/AppleIDFix.log", "/var/mobile/Library/Caches/GameKit/AppleIDFix.log"};
+    FILE *f = NULL;
+    for (int i = 0; i < 2 && !f; i++) {
+        struct stat st;
+        if (!stat(paths[i], &st) && st.st_size > 512 * 1024) {
+            char old[160];
+            snprintf(old, sizeof old, "%s.old", paths[i]);
+            rename(paths[i], old);
+        }
+        f = fopen(paths[i], "a");
+    }
     if (f) {
         time_t t = time(NULL);
         char ts[16];
@@ -85,23 +119,22 @@ void AIFLog(NSString *fmt, ...) {
     }
 }
 
-static gsa_anisette_url g_au;
-
 NSDictionary *AIFAnisette(void) {
     NSString *url = pref(@"anisetteURL", @"");
     if (!url.length) url = AIF_DEFAULT_ANISETTE; // empty field = the public service
-    memset(&g_au, 0, sizeof g_au);
-    snprintf(g_au.url, sizeof g_au.url, "%s", url.UTF8String);
+    gsa_anisette_url au;  // per call, several threads fetch at once
+    memset(&au, 0, sizeof au);
+    snprintf(au.url, sizeof au.url, "%s", url.UTF8String);
     // per-device service (our public one): the first call may provision this device's identity,
     // which sends two requests straight to gsa.apple.com
     NSString *dev = pref(@"deviceID", @"");
     // default on: the public service only knows the per-device mode
     if ([pref(@"perDevice", @YES) boolValue] && dev.length == 32) {
-        snprintf(g_au.device, sizeof g_au.device, "%s", dev.UTF8String);
+        snprintf(au.device, sizeof au.device, "%s", dev.UTF8String);
         gsa_http_allow_apple(1);
     }
-    NSDictionary *an = CFBridgingRelease(gsa_anisette_from_url(&g_au));
-    if (!an) AIFLog(@"anisette: none (service status %d)", g_au.last_status);
+    NSDictionary *an = CFBridgingRelease(gsa_anisette_from_url(&au));
+    if (!an) AIFLog(@"anisette: none (service status %d)", au.last_status);
     return an;
 }
 
@@ -204,29 +237,39 @@ NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         g_cache = [NSMutableDictionary new];
+        g_bad = [NSMutableDictionary new];
         g_gsaq = dispatch_queue_create("aif.gsa", NULL);
     });
     NSString *hit = cachedPet(user, password);
     if (hit) return hit;
 
     NSString *key = cacheKey(user, password);
-    static NSMutableSet *inflight;
+    // daemons retry on their own (our dead end looks like a network error to them). every retry with
+    // the same wrong password would count towards apple locking the id, so wait before trying it again
+    @synchronized(g_cache) {
+        double left = [g_bad[key] doubleValue] - CFAbsoluteTimeGetCurrent();
+        if (left > 0) {
+            AIFLog(@"same wrong password again, not trying (%.0f s left)", left);
+            return nil;
+        }
+    }
+    // key -> group of the running login, so a second caller wakes up when it ends
+    static NSMutableDictionary *inflight;
     static dispatch_once_t io;
-    dispatch_once(&io, ^{ inflight = [NSMutableSet new]; });
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_once(&io, ^{ inflight = [NSMutableDictionary new]; });
+    dispatch_group_t g;
     @synchronized(inflight) {
-        if ([inflight containsObject:key]) {
-            // another attempt is already logging in; just wait for the cache
-        } else {
-            [inflight addObject:key];
-            dispatch_async(g_gsaq, ^{
+        g = inflight[key];
+        if (!g) {
+            g = dispatch_group_create();
+            inflight[key] = g;
+            dispatch_group_async(g, g_gsaq, ^{
                 petLogin(user, password, key);
-                @synchronized(inflight) { [inflight removeObject:key]; }
-                dispatch_semaphore_signal(sem);
+                @synchronized(inflight) { [inflight removeObjectForKey:key]; }
             });
         }
     }
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+    dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
     return cachedPet(user, password);
 }
 
@@ -273,7 +316,11 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
             @synchronized(g_cache) { g_cache[user.lowercaseString] = adsid; }
             AIFLog(@"got pet (%lu chars)", (unsigned long)pet.length);
         } else {
-            AIFLog(@"no pet: %s ec %ld %s", gsa_strerror(r), gsa_last_ec(s), gsa_last_em(s));
+            long ec = gsa_last_ec(s);
+            AIFLog(@"no pet: %s ec %ld %s", gsa_strerror(r), ec, gsa_last_em(s));
+            // -22406 / -20101: apple id or password wrong
+            if (r == GSA_ERR_SERVER && (ec == -22406 || ec == -20101))
+                @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT); }
         }
         gsa_session_free(s);
         }

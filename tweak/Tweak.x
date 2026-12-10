@@ -132,7 +132,7 @@ static void deadEnd(NSMutableURLRequest *m, NSString *why) {
     NSString *u = nil, *p = nil;
     if (![m isKindOfClass:MReq()]) return m;
     if (AIFParseBasic([m valueForHTTPHeaderField:@"Authorization"], &u, &p)) {
-        AIFLog(@"authenticate: password auth for %@", u);
+        AIFLog(@"authenticate: password auth for %@", AIFMask(u));
         if (active(@"icloud")) {
             NSString *pet = AIFPetFor(u, p);
             if (pet) [m setValue:AIFMakeBasic(u, pet) forHTTPHeaderField:@"Authorization"];
@@ -150,7 +150,10 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
         options:NSPropertyListMutableContainers format:NULL error:NULL];
     if (![d isKindOfClass:[NSMutableDictionary class]]) return;
     NSString *u = d[@"apple-id"], *p = d[@"password"];
-    AIFLog(@"%@ for %@, delegates %@", what, u, [d[@"delegates"] allKeys]);
+    if (![u isKindOfClass:[NSString class]]) u = nil;  // only plain strings go any further
+    if (![p isKindOfClass:[NSString class]]) p = nil;
+    AIFLog(@"%@ for %@, delegates %@", what, AIFMask(u),
+        [d[@"delegates"] isKindOfClass:[NSDictionary class]] ? [d[@"delegates"] allKeys] : nil);
     // field names + kind only, never values (password may be a token here)
     NSMutableArray *kinds = [NSMutableArray array];
     for (NSString *k in d) [kinds addObject:[NSString stringWithFormat:@"%@:%@%lu", k, NSStringFromClass([d[k] class]),
@@ -229,7 +232,7 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
 %hook IMDAppleIDRegistrationCenter
 - (void)__reallySendAuthentication:(id)reg password:(id)pw {
     NSString *email = [reg respondsToSelector:@selector(email)] ? [reg performSelector:@selector(email)] : nil;
-    AIFLog(@"ids auth for %@ (has password %d)", email, [pw length] > 0);
+    AIFLog(@"ids auth for %@ (has password %d)", AIFMask(email), [pw length] > 0);
     if (!active(@"ids") || ![pw length] || !email) {
         %orig;
         return;
@@ -260,7 +263,7 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
 
 %hook GKClientProxy
 - (void)_authenticateUsername:(id)user password:(id)pw validateOnly:(BOOL)validate handler:(id)handler {
-    AIFLog(@"gk-authenticate-user for %@ validateOnly %d", user, validate);
+    AIFLog(@"gk-authenticate-user for %@ validateOnly %d", AIFMask(user), validate);
     if (!active(@"gamecenter") || ![pw length]) {
         %orig;
         return;
@@ -337,13 +340,18 @@ static NSData *aifFilterAuthResponse(NSData *data, NSDictionary **summary) {
     if (![p isKindOfClass:[NSMutableDictionary class]]) { if (summary) *summary = @{@"empty": @YES}; return data; }
     NSMutableDictionary *d = p;
     NSString *ft = [d[@"failureType"] description] ?: @"", *cm = [d[@"customerMessage"] description] ?: @"";
-    BOOL token = [d[@"passwordToken"] length] > 0;
+    id pt = d[@"passwordToken"];
+    BOOL token = [pt isKindOfClass:[NSString class]] && [pt length] > 0;  // apple's answer, don't trust its types
     if (summary) *summary = @{@"failureType": ft, @"customerMessage": cm, @"token": @(token)};
     NSMutableArray *removed = [NSMutableArray array];
     if ([g_prefsBool(@"storeFilterResponse", @YES) boolValue]) {
         for (NSString *k in @[@"subscriptionStatus", @"accountFlags", @"metrics"])
             if (d[k]) { [d removeObjectForKey:k]; [removed addObject:k]; }
-        if (token && d[@"status"] && [d[@"status"] integerValue] != 0) { d[@"status"] = @0; [removed addObject:@"status->0"]; }
+        id st = d[@"status"];
+        if (token && [st respondsToSelector:@selector(integerValue)] && [st integerValue] != 0) {
+            d[@"status"] = @0;
+            [removed addObject:@"status->0"];
+        }
     }
     AIFLog(@"store response: token %d dsid %d failureType '%@' message '%@' | keys %@%@", token,
         d[@"dsPersonId"] != nil, ft, cm.length > 120 ? [cm substringToIndex:120] : cm,
@@ -865,6 +873,7 @@ static void installStoreFront(void) {
 // while the switch is turned on and CoreTelephony says no SIM is in, settings hears "no sms device" and
 // offers the sign-in. pref idsNoSIM, default on.
 static BOOL g_msgsNoSIM;
+static BOOL g_msgsSetupShown;
 
 static BOOL aifNoSIM(void) {
     CFStringRef (*status)(void) = (CFStringRef (*)(void))dlsym(RTLD_DEFAULT, "CTSIMSupportGetSIMStatus");
@@ -874,16 +883,74 @@ static BOOL aifNoSIM(void) {
     return st && CFEqual(st, *notIn);
 }
 
+// sign out (CNFRegController signoutAccount: = _signOutAccount:delete:NO) leaves the imessage account behind,
+// marked signed out. turning the switch on then activates only that account, iOS skips it as signed out and
+// the switch flips back, with no sign-in offered. so without a SIM, imessage sign-out deletes the account,
+// and accounts that are only left signed out get deleted when the switch is turned on. with no account
+// left iOS still goes straight to reloadSpecifiers (imagent not connected yet), so we open the sign-in.
+@interface CNFRegController : NSObject
+- (NSInteger)serviceType;
+- (id)initWithServiceType:(NSInteger)t;
+- (NSArray *)accounts;
+- (BOOL)_accountIsSignedOut:(id)a;
+- (void)_signOutAccount:(id)a delete:(BOOL)d;
+@end
+
+@interface CKSettingsMessagesController : NSObject
+- (void)_showMadridSetupIfNecessary:(BOOL)a;
+@end
+
+static BOOL aifMsgsNoSIMFix(void) {
+    return active(@"ids") && [g_prefsBool(@"idsNoSIM", @YES) boolValue] && aifNoSIM();
+}
+
+static void aifDropSignedOutIMessage(void) {
+    Class C = objc_getClass("CNFRegController");
+    if (![C instancesRespondToSelector:@selector(initWithServiceType:)] ||
+        ![C instancesRespondToSelector:@selector(_accountIsSignedOut:)] ||
+        ![C instancesRespondToSelector:@selector(_signOutAccount:delete:)]) return;
+    CNFRegController *rc = [[C alloc] initWithServiceType:1];
+    NSArray *accs = [rc respondsToSelector:@selector(accounts)] ? [rc accounts] : nil;
+    if (![accs isKindOfClass:[NSArray class]] || ![accs count]) return;
+    for (id a in accs) if (![rc _accountIsSignedOut:a]) return;
+    AIFLog(@"messages: no sim, deleting %lu signed-out account(s)", (unsigned long)[accs count]);
+    for (id a in [accs copy]) [rc _signOutAccount:a delete:YES];
+}
+
 %group MsgSettings
+%hook CNFRegController
+- (void)signoutAccount:(id)a {
+    if ([self serviceType] == 1 && aifMsgsNoSIMFix()) {
+        AIFLog(@"messages: no sim, sign-out deletes the account");
+        [self _signOutAccount:a delete:YES];
+        return;
+    }
+    %orig;
+}
+%end
+
 %hook CKSettingsMessagesController
 - (void)setMadridEnabled:(id)v specifier:(id)spec {
-    g_msgsNoSIM = [v boolValue] && active(@"ids") && [g_prefsBool(@"idsNoSIM", @YES) boolValue] && aifNoSIM();
-    if (g_msgsNoSIM) AIFLog(@"messages: no sim, offering the apple id sign-in");
+    g_msgsNoSIM = [v respondsToSelector:@selector(boolValue)] && [v boolValue] && aifMsgsNoSIMFix();
+    if (g_msgsNoSIM) {
+        aifDropSignedOutIMessage();
+        AIFLog(@"messages: no sim, offering the apple id sign-in");
+    }
+    g_msgsSetupShown = NO;
     %orig;
+    // with no account left iOS can stop before the sign-in (seen after a sign-out): open it ourselves
+    if (g_msgsNoSIM && !g_msgsSetupShown && [self respondsToSelector:@selector(_showMadridSetupIfNecessary:)]) {
+        AIFLog(@"messages: no sim, sign-in not shown, opening it");
+        [self _showMadridSetupIfNecessary:NO];
+    }
     g_msgsNoSIM = NO;
 }
 - (BOOL)_isSMSDevice {
     return g_msgsNoSIM ? NO : %orig;
+}
+- (void)_showMadridSetupIfNecessary:(BOOL)a {
+    g_msgsSetupShown = YES;
+    %orig;
 }
 %end
 %end
@@ -905,9 +972,6 @@ static BOOL aifNoSIM(void) {
 // default on. the plain setter calls the animated one.
 @interface CNFRegSettingsController : NSObject
 - (void)reloadSpecifierID:(NSString *)i;
-@end
-@interface CNFRegController : NSObject
-- (NSInteger)serviceType;
 @end
 @interface CNFRegSignInController : NSObject
 - (CNFRegController *)regController;

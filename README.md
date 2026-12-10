@@ -16,7 +16,8 @@ iOS 6 sends your plain password to Apple, which Apple no longer accepts from old
 
 ### iMessage on iPhones without a SIM
 iOS 6 only offers the Apple ID sign-in for iMessage on devices without phone service. On an iPhone without a SIM card
-the switch just flipped back. AppleIDFix Classic offers the Apple ID sign-in there.
+the switch just flipped back. AppleIDFix Classic offers the Apple ID sign-in there. Signing out removes the iMessage
+account on these iPhones, so turning iMessage on again offers the sign-in again.
 
 ### Apple Push repair
 iMessage needs Apple Push, and Apple Push needs the device's activation key. Devices that were restored with old
@@ -52,12 +53,12 @@ iOS 6.1.4. Needs Cydia Substrate and PreferenceLoader.
 
 ## Installation
 
-From the Classic Project Cydia source once it is out, or build the package yourself (see below).
+Add the Classic Project Cydia source `http://cydia.classicproject.app/` and install AppleIDFix Classic, or build the
+package yourself (see below). The current version is 1.0 beta 1.
 
 ## Known limitations
 
 - FaceTime doesn't work yet (the switch stays off, see above).
-- Signing out of iMessage in Settings doesn't work yet.
 - When Apple's own servers are down, AppleIDFix Classic can't help. Apple's System Status page shows it.
 - Settings may keep showing "Waiting for activation…" under iMessage while iMessage works.
 - Buying paid apps and codes by text message are not tested yet.

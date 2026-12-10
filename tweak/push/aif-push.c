@@ -16,7 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
-extern char ***_NSGetEnviron(void);  // crt_externs.h is not in the ios sdk
+// setuid root: children get a fixed env, not the caller's (TAR_OPTIONS & co)
+static char *clean_env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
 
 #define BACKUP_DIR "/var/root/Library/AppleIDFix"
 
@@ -96,7 +97,7 @@ static int imei_9900(void *c) {
 static int run(char *const argv[]) {
     pid_t pid;
     int st;
-    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, *_NSGetEnviron())) return -1;
+    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, clean_env)) return -1;
     if (waitpid(pid, &st, 0) < 0) return -1;
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }

@@ -12,6 +12,7 @@ void AIFLoadPrefs(void);
 BOOL AIFEnabled(void);          // master switch, default off
 BOOL AIFTraceOnly(void);        // only log what would happen, default on
 BOOL AIFServiceOn(NSString *k); // icloud, ids, gamecenter, store
+NSString *AIFMask(NSString *s);
 void AIFLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 
 // fresh anisette headers from the configured server, nil if none
