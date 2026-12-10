@@ -10,6 +10,7 @@
 #include <notify.h>
 #include "gsa.h"
 #include "gsa_crypto.h"
+#include "gsa_http.h"
 
 // CFUserNotification isn't in the iOS sdk headers
 typedef struct __CFUserNotification *CFUserNotificationRef;
@@ -79,9 +80,8 @@ static id pref(NSString *k, id def) {
     return p[k] ?: def;
 }
 
-// active right after installing: enabled on, "log only" off unless the user changes it
+// active right after installing
 BOOL AIFEnabled(void) { return [pref(@"enabled", @YES) boolValue]; }
-BOOL AIFTraceOnly(void) { return [pref(@"traceOnly", @NO) boolValue]; }
 BOOL AIFServiceOn(NSString *k) { return [pref([@"svc_" stringByAppendingString:k], @YES) boolValue]; }
 
 // apple ids in the log as a***@domain, people post logs
@@ -122,16 +122,19 @@ void AIFLog(NSString *fmt, ...) {
 }
 
 NSDictionary *AIFAnisette(void) {
-    NSString *url = pref(@"anisetteURL", @"");
-    if (!url.length) url = AIF_DEFAULT_ANISETTE; // empty field = the public service
+    NSString *url = AIF_DEFAULT_ANISETTE;
+#ifdef DEBUG
+    // test servers only in debug builds, release always uses ours
+    if ([pref(@"anisetteURL", @"") length]) url = pref(@"anisetteURL", @"");
+#endif
     gsa_anisette_url au;  // per call, several threads fetch at once
     memset(&au, 0, sizeof au);
     snprintf(au.url, sizeof au.url, "%s", url.UTF8String);
     // per-device service (our public one): the first call may provision this device's identity,
     // which sends two requests straight to gsa.apple.com
     NSString *dev = pref(@"deviceID", @"");
-    // default on: the public service only knows the per-device mode
-    if ([pref(@"perDevice", @YES) boolValue] && dev.length == 32) {
+    // the public service only knows the per-device mode
+    if (dev.length == 32) {
         snprintf(au.device, sizeof au.device, "%s", dev.UTF8String);
         gsa_http_allow_apple(1);
     }
@@ -297,8 +300,10 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
         gsa_http_allow_apple(1);
         gsa_session *s = gsa_session_create(user.UTF8String);
         gsa_session_set_anisette(s, anisette_cb, NULL);
+#ifdef DEBUG
         NSString *ua = pref(@"userAgent", @"");
         if (ua.length) gsa_session_set_user_agent(s, ua.UTF8String);
+#endif
         int r = gsa_login(s, pw.UTF8String);
         AIFLog(@"gsa login: %s (ec %ld)", gsa_strerror(r), gsa_last_ec(s));
         if (r == GSA_NEED_2FA_DEVICE) {
@@ -360,4 +365,21 @@ NSString *AIFMakeBasic(NSString *user, NSString *pw) {
     NSString *r = b ? [@"Basic " stringByAppendingString:@(b)] : nil;
     free(b);
     return r;
+}
+
+// called from the prefs bundle (dlsym), the tweak is loaded in Preferences. our mbedtls client because
+// ios 6's own tls can't reach cloudflare. not an apple host, so the apple switch doesn't matter
+__attribute__((visibility("default"))) int AIFPostReport(CFDataRef gz, CFDataRef *answer) {
+    if (answer) *answer = NULL;
+    if (!gz) return -1;
+    NSDictionary *h = @{@"Content-Type" : @"application/gzip", @"User-Agent" : @"AppleIDFix-Report/1"};
+    gsa_http_req rq = {"POST", "https://report.classicproject.app/v1/report", (__bridge CFDictionaryRef)h, gz};
+    gsa_http_resp rs;
+    int r = gsa_http_send(NULL, &rq, &rs);
+    if (r) { AIFLog(@"report: send failed (%d)", r); return r; }
+    int st = rs.status;
+    if (answer && rs.body) *answer = CFRetain(rs.body);
+    gsa_http_resp_free(&rs);
+    AIFLog(@"report: http %d", st);
+    return st == 200 ? 0 : st;
 }

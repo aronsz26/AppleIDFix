@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Signs you in to iCloud, iMessage, Game Center and the App Store again. For iCloud, iMessage and Game Center your password is replaced by a short-lived Apple token before it is sent. "Log only" changes nothing and just writes a log for troubleshooting.</string>
+			<string>Signs you in to iCloud, iMessage, Game Center and the App Store again. For iCloud, iMessage and Game Center your password is replaced by a short-lived Apple token before it is sent.</string>
 			<key>label</key>
 			<string>AppleIDFix Classic</string>
 		</dict>
@@ -25,20 +25,6 @@
 			<string>enabled</string>
 			<key>label</key>
 			<string>Enabled</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.aronsz26.appleidfix/prefs</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.aronsz26.appleidfix</string>
-			<key>key</key>
-			<string>traceOnly</string>
-			<key>label</key>
-			<string>Log only</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -107,52 +93,6 @@
 			<string>statusApple</string>
 			<key>label</key>
 			<string>Apple</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>Address of the sign-in service (anisette). Leave empty to use the public service. Only change this if you run your own.</string>
-			<key>label</key>
-			<string>Sign-in service</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.aronsz26.appleidfix/prefs</string>
-			<key>autoCaps</key>
-			<string>None</string>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.aronsz26.appleidfix</string>
-			<key>key</key>
-			<string>anisetteURL</string>
-			<key>keyboard</key>
-			<string>URL</string>
-			<key>label</key>
-			<string>URL</string>
-			<key>noAutoCorrect</key>
-			<true/>
-			<key>placeholder</key>
-			<string>https://anisette.classicproject.app/</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.aronsz26.appleidfix/prefs</string>
-			<key>autoCaps</key>
-			<string>None</string>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.aronsz26.appleidfix</string>
-			<key>key</key>
-			<string>userAgent</string>
-			<key>label</key>
-			<string>User-Agent</string>
-			<key>noAutoCorrect</key>
-			<true/>
-			<key>placeholder</key>
-			<string>automatic</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -254,7 +194,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Store sign-in only. On: route the sign-in to Apple's current endpoint, which the device signs itself (FairPlay). Off: use the old endpoint. Takes effect when App Store / iTunes is on and Log only is off.</string>
+			<string>Store sign-in only. On: route the sign-in to Apple's current endpoint, which the device signs itself (FairPlay). Off: use the old endpoint. Takes effect when App Store / iTunes is on.</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>
@@ -269,6 +209,34 @@
 			<string>storeNativeAuth</string>
 			<key>label</key>
 			<string>Current sign-in endpoint</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Sends the AppleIDFix Classic log and diagnostics about this iPhone to the developer. Never your password, codes or tokens.</string>
+			<key>id</key>
+			<string>helpGroup</string>
+			<key>label</key>
+			<string>Help</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>sendReport:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>id</key>
+			<string>sendReport</string>
+			<key>label</key>
+			<string>Send Report to Developer…</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Copyright © 2026 aronsz26 / Classic Project. All rights reserved.</string>
+			<key>id</key>
+			<string>copyrightGroup</string>
 		</dict>
 	</array>
 	<key>title</key>

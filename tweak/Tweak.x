@@ -1,7 +1,7 @@
 // Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
 // Source available, see LICENSE: read only, no copying or changing without permission.
 // hooks for the iOS 6 sign-in paths
-// default is trace only: logs what happens, changes nothing until enabled + traceOnly off.
+// on by default after installing, the Enabled switch turns everything off.
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
@@ -81,7 +81,7 @@ static Class MReq(void) {
 }
 
 static BOOL active(NSString *svc) {
-    return AIFEnabled() && !AIFTraceOnly() && AIFServiceOn(svc);
+    return AIFEnabled() && AIFServiceOn(svc);
 }
 
 static BOOL appleHost(NSURL *u) {
@@ -158,8 +158,12 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
         [d[@"delegates"] isKindOfClass:[NSDictionary class]] ? [d[@"delegates"] allKeys] : nil);
     // field names + kind only, never values (password may be a token here)
     NSMutableArray *kinds = [NSMutableArray array];
-    for (NSString *k in d) [kinds addObject:[NSString stringWithFormat:@"%@:%@%lu", k, NSStringFromClass([d[k] class]),
-        (unsigned long)([d[k] respondsToSelector:@selector(length)] ? [d[k] length] : 0)]];
+    // no size for secrets (password length is nobody's business, logs get sent)
+    for (NSString *k in d) {
+        BOOL secret = [k.lowercaseString rangeOfString:@"password"].location != NSNotFound || [k.lowercaseString rangeOfString:@"token"].location != NSNotFound;
+        [kinds addObject:[NSString stringWithFormat:@"%@:%@%lu", k, NSStringFromClass([d[k] class]),
+            (unsigned long)(!secret && [d[k] respondsToSelector:@selector(length)] ? [d[k] length] : 0)]];
+    }
     AIFLog(@"   req fields %@", [kinds componentsJoinedByString:@" "]);
     // per delegate: which parameters ios sends (names + kind/size, no values)
     if ([d[@"delegates"] isKindOfClass:[NSDictionary class]])
@@ -167,8 +171,11 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
             id dv = d[@"delegates"][dk];
             NSMutableArray *pk = [NSMutableArray array];
             if ([dv isKindOfClass:[NSDictionary class]])
-                for (NSString *k in dv) [pk addObject:[NSString stringWithFormat:@"%@:%@%lu", k, NSStringFromClass([dv[k] class]),
-                    (unsigned long)([dv[k] respondsToSelector:@selector(length)] ? [dv[k] length] : 0)]];
+                for (NSString *k in dv) {
+                    BOOL secret = [k.lowercaseString rangeOfString:@"password"].location != NSNotFound || [k.lowercaseString rangeOfString:@"token"].location != NSNotFound;
+                    [pk addObject:[NSString stringWithFormat:@"%@:%@%lu", k, NSStringFromClass([dv[k] class]),
+                        (unsigned long)(!secret && [dv[k] respondsToSelector:@selector(length)] ? [dv[k] length] : 0)]];
+                }
             AIFLog(@"   delegate %@ params %@", dk, pk.count ? [pk componentsJoinedByString:@" "] : @"(none)");
         }
     AIFLog(@"   req headers %@", [[[[m allHTTPHeaderFields] allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]);
@@ -608,7 +615,7 @@ static BOOL aifBagFromAppleTLS(void) {
 }
 
 static BOOL aifBagFixOn(void) {
-    return AIFEnabled() && !AIFTraceOnly() && [g_prefsBool(@"storeBagFix", @YES) boolValue];
+    return AIFEnabled() && [g_prefsBool(@"storeBagFix", @YES) boolValue];
 }
 
 static BOOL aifAcceptDamaged(id cert, NSString *what) {
@@ -1246,10 +1253,10 @@ static void prefsChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
         }
         if ([proc isEqualToString:@"AppStore"] || [proc isEqualToString:@"MobileStore"]) {
             _dyld_register_func_for_add_image(addImageStoreBagOnly);
-            AIFLog(@"loaded in %@ (store bag only, trace only %d)", proc, AIFTraceOnly());
+            AIFLog(@"loaded in %@ (store bag only)", proc);
             return;
         }
         _dyld_register_func_for_add_image(addImage);
-        AIFLog(@"loaded in %@ (trace only %d)", proc, AIFTraceOnly());
+        AIFLog(@"loaded in %@", proc);
     }
 }

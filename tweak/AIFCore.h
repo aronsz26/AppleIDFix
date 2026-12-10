@@ -3,7 +3,7 @@
 #import <Foundation/Foundation.h>
 
 #define AIF_DOMAIN "com.aronsz26.appleidfix"
-// public per-device anisette service, used when the field is empty
+// public per-device anisette service (the only one; debug builds can override it with the anisetteURL pref)
 #define AIF_DEFAULT_ANISETTE @"https://anisette.classicproject.app/"
 
 #ifdef __cplusplus
@@ -11,8 +11,7 @@ extern "C" {
 #endif
 
 void AIFLoadPrefs(void);
-BOOL AIFEnabled(void);          // master switch, default off
-BOOL AIFTraceOnly(void);        // only log what would happen, default on
+BOOL AIFEnabled(void);          // master switch, default on
 BOOL AIFServiceOn(NSString *k); // icloud, ids, gamecenter, store
 NSString *AIFMask(NSString *s);
 void AIFLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -29,6 +28,10 @@ NSString *AIFAdsidFor(NSString *user);
 
 // alert with OK/Cancel (and a code field), blocks up to 180 s; nil on cancel. not on the main thread
 NSString *AIFAskUser(NSString *title, NSString *msg, BOOL field);
+
+// report for the developer: https post of a gzipped json body to report.classicproject.app over our own tls
+// (ios 6 can't talk to cloudflare). the prefs bundle finds it with dlsym. 0 = sent, body = server answer
+int AIFPostReport(CFDataRef gz, CFDataRef *answer);
 
 // "Basic base64(user:pw)" helpers
 BOOL AIFParseBasic(NSString *auth, NSString **user, NSString **pw);

@@ -37,14 +37,16 @@ Adds the root certificates iOS 6 is missing for today's Apple servers. They are 
 ## Settings
 
 Settings › AppleIDFix Classic:
-- **Enabled** (on) and **Log only** (off, writes a log and changes nothing)
-- **Sign-in service** URL, empty = public service
+- **Enabled** (on)
 - **Verification code**: a window asks for it, or append it to the password
 - **Apple Push**: state of Apple Push, with the repair button when it is broken, or a button that restarts Apple
   Push and iMessage when it is fine
 - **Status**: whether the sign-in service is running and whether Apple reports a problem with its own services
   (from status.classicproject.app)
 - **Services**: iCloud, iMessage, Game Center, App Store, each on its own
+- **Send Report to Developer**: sends the log, recent crash reports of the sign-in services, the iPhone model and iOS
+  version, installed packages and which services are signed in to report.classicproject.app, and shows a report
+  number. Apple IDs are masked; passwords, codes, tokens, phone numbers and device IDs are removed before sending
 
 ## Compatibility
 

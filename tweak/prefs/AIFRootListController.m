@@ -3,6 +3,9 @@
 #import <UIKit/UIKit.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <sys/sysctl.h>
+#include <dlfcn.h>
+#include <zlib.h>
 
 extern char ***_NSGetEnviron(void);  // crt_externs.h is not in the ios sdk
 
@@ -16,12 +19,13 @@ extern char ***_NSGetEnviron(void);  // crt_externs.h is not in the ios sdk
 - (NSArray *)loadSpecifiersFromPlistName:(NSString *)name target:(id)target;
 - (void)reloadSpecifiers;
 - (void)reloadSpecifierID:(NSString *)i;
+- (PSSpecifier *)specifierForID:(NSString *)i;
 @end
 
 @interface AIFRootListController : PSListController <UIAlertViewDelegate>
 @end
 
-enum { kAskRepair = 1, kAskDeactivate };
+enum { kAskRepair = 1, kAskDeactivate, kAskReport };
 
 // runs /usr/libexec/aif-push, returns its exit code (-1 if it didn't run)
 static int aifPush(NSArray *args, NSString **out, NSString **err) {
@@ -76,10 +80,146 @@ static NSString *appleActivationState(void) {
     return nil;
 }
 
+// ---- report for the developer ----
+
+static NSString *sysctlStr(const char *name) {
+    char b[128];
+    size_t n = sizeof b;
+    if (sysctlbyname(name, b, &n, NULL, 0)) return @"?";
+    return [NSString stringWithUTF8String:b] ?: @"?";
+}
+
+// installed packages ("name version") and our own version, from dpkg's status file
+static NSArray *dpkgPackages(NSString **ours) {
+    NSString *st = [NSString stringWithContentsOfFile:@"/var/lib/dpkg/status" encoding:NSUTF8StringEncoding error:NULL];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *blk in [st componentsSeparatedByString:@"\n\n"]) {
+        NSString *pkg = nil, *ver = nil;
+        BOOL inst = NO;
+        for (NSString *l in [blk componentsSeparatedByString:@"\n"]) {
+            if ([l hasPrefix:@"Package: "]) pkg = [l substringFromIndex:9];
+            else if ([l hasPrefix:@"Version: "]) ver = [l substringFromIndex:9];
+            else if ([l hasPrefix:@"Status: "]) inst = [l hasSuffix:@" installed"];
+        }
+        if (!pkg || !inst) continue;
+        [out addObject:[NSString stringWithFormat:@"%@ %@", pkg, ver ?: @"?"]];
+        if (ours && [pkg isEqualToString:@"com.aronsz26.appleidfix"]) *ours = ver;
+    }
+    [out sortUsingSelector:@selector(compare:)];
+    return out;
+}
+
+static NSString *prettyVersion(NSString *v) {
+    if (!v) return nil;
+    NSRange dash = [v rangeOfString:@"-" options:NSBackwardsSearch];  // debian revision isn't shown
+    if (dash.location != NSNotFound) v = [v substringToIndex:dash.location];
+    return [v stringByReplacingOccurrencesOfString:@"~beta" withString:@" beta "];
+}
+
+static NSString *readTail(NSString *path, unsigned long long max) {
+    NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!h) return nil;
+    unsigned long long end = [h seekToEndOfFile];
+    [h seekToFileOffset:end > max ? end - max : 0];
+    NSData *d = [h readDataToEndOfFile];
+    [h closeFile];
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]
+        ?: [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding];
+}
+
+// last safety net before anything leaves the phone: apple ids masked like the log does,
+// long numbers (phone numbers, dsids) and token-like strings out, the device name out
+static NSString *scrub(NSString *s) {
+    if (!s.length) return s;
+    NSMutableString *m = [s mutableCopy];
+    NSString *dev = [UIDevice currentDevice].name;
+    if (dev.length > 2) [m replaceOccurrencesOfString:dev withString:@"<device name>" options:0 range:NSMakeRange(0, m.length)];
+    NSString *devDash = [dev stringByReplacingOccurrencesOfString:@" " withString:@"-"];
+    if (devDash.length > 2) [m replaceOccurrencesOfString:devDash withString:@"<device name>" options:0 range:NSMakeRange(0, m.length)];
+    NSRegularExpression *mail = [NSRegularExpression regularExpressionWithPattern:@"([A-Za-z0-9])[A-Za-z0-9._%+-]*@(?=[A-Za-z0-9-]+\\.)" options:0 error:NULL];
+    [mail replaceMatchesInString:m options:0 range:NSMakeRange(0, m.length) withTemplate:@"$1***@"];
+    // hex ids (udid in store urls, guid=...) anywhere, even glued to other text
+    NSRegularExpression *hexid = [NSRegularExpression regularExpressionWithPattern:@"[0-9a-fA-F]{32,}" options:0 error:NULL];
+    [hexid replaceMatchesInString:m options:0 range:NSMakeRange(0, m.length) withTemplate:@"[redacted]"];
+    // old log lines had the length of the password field
+    NSRegularExpression *pwlen = [NSRegularExpression regularExpressionWithPattern:@"((?:password|token)[A-Za-z-]*:__?[A-Za-z]+?)[0-9]+" options:NSRegularExpressionCaseInsensitive error:NULL];
+    [pwlen replaceMatchesInString:m options:0 range:NSMakeRange(0, m.length) withTemplate:@"$1"];
+    NSRegularExpression *num = [NSRegularExpression regularExpressionWithPattern:@"\\+?\\b[0-9]{9,}\\b" options:0 error:NULL];
+    [num replaceMatchesInString:m options:0 range:NSMakeRange(0, m.length) withTemplate:@"[number]"];
+    // tokens: long runs with digits and mixed case, or long hex
+    NSRegularExpression *tok = [NSRegularExpression regularExpressionWithPattern:@"[A-Za-z0-9+/=_-]{32,}" options:0 error:NULL];
+    NSArray *hits = [tok matchesInString:m options:0 range:NSMakeRange(0, m.length)];
+    NSCharacterSet *dig = [NSCharacterSet decimalDigitCharacterSet], *up = [NSCharacterSet uppercaseLetterCharacterSet],
+                   *lo = [NSCharacterSet lowercaseLetterCharacterSet],
+                   *nonhex = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"] invertedSet];
+    for (NSTextCheckingResult *r in [hits reverseObjectEnumerator]) {
+        NSString *t = [m substringWithRange:r.range];
+        BOOL mixed = [t rangeOfCharacterFromSet:dig].location != NSNotFound && [t rangeOfCharacterFromSet:up].location != NSNotFound
+                     && [t rangeOfCharacterFromSet:lo].location != NSNotFound;
+        BOOL hex = [t rangeOfCharacterFromSet:nonhex].location == NSNotFound;
+        if (mixed || hex) [m replaceCharactersInRange:r.range withString:@"[redacted]"];
+    }
+    return m;
+}
+
+static id plistAt(NSString *name) {
+    return [NSDictionary dictionaryWithContentsOfFile:[@"/var/mobile/Library/Preferences/" stringByAppendingString:name]];
+}
+
+static NSString *simState(void) {
+    void *ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+    CFStringRef (*f)(void) = ct ? (CFStringRef(*)(void))dlsym(ct, "CTSIMSupportGetSIMStatus") : NULL;
+    NSString *s = f ? (__bridge NSString *)f() : nil;
+    return s ? [s stringByReplacingOccurrencesOfString:@"kCTSIMSupportSIMStatus" withString:@""] : @"?";
+}
+
+// newest crash and sandbox reports of the processes we touch, last 14 days
+static NSArray *crashReports(void) {
+    NSArray *procs = @[@"Preferences", @"accountsd", @"imagent", @"apsd", @"gamed", @"itunesstored", @"SpringBoard",
+                       @"AppStore", @"MobileStore", @"Setup", @"Sandbox-"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSString *dir in @[@"/var/mobile/Library/Logs/CrashReporter", @"/var/mobile/Library/Logs/CrashReporter/Retired"]) {
+        for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:NULL]) {
+            BOOL want = NO;
+            for (NSString *p in procs) if ([f hasPrefix:p]) want = YES;
+            if (!want || !([f hasSuffix:@".plist"] || [f hasSuffix:@".ips"])) continue;
+            NSString *path = [dir stringByAppendingPathComponent:f];
+            NSDate *d = [fm attributesOfItemAtPath:path error:NULL].fileModificationDate;
+            if (d && -[d timeIntervalSinceNow] < 14 * 86400) [found addObject:@{@"p" : path, @"d" : d}];
+        }
+    }
+    [found sortUsingComparator:^NSComparisonResult(id a, id b) { return [b[@"d"] compare:a[@"d"]]; }];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *c in found) {
+        if (out.count >= 8) break;
+        NSString *t = readTail(c[@"p"], 48 * 1024);
+        if (t) [out addObject:@{@"file" : scrub([c[@"p"] lastPathComponent]), @"text" : scrub(t)}];
+    }
+    return out;
+}
+
+static NSData *gzipData(NSData *in) {
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (deflateInit2(&z, 9, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return nil;
+    NSMutableData *out = [NSMutableData dataWithLength:deflateBound(&z, in.length) + 64];
+    z.next_in = (Bytef *)in.bytes;
+    z.avail_in = (uInt)in.length;
+    z.next_out = out.mutableBytes;
+    z.avail_out = (uInt)out.length;
+    int r = deflate(&z, Z_FINISH);
+    out.length = z.total_out;
+    deflateEnd(&z);
+    return r == Z_STREAM_END ? out : nil;
+}
+
 @implementation AIFRootListController {
     NSString *_push;
     NSDictionary *_status;
     BOOL _statusLoading;
+    UIAlertView *_sending;
+    NSDate *_lastReport;
 }
 
 // status rows load in the background, the page shows right away
@@ -134,6 +274,12 @@ static NSString *appleActivationState(void) {
                 [m removeObject:sp];
             else if ([i isEqualToString:@"pushReconnect"] && ![_push isEqualToString:@"ok"])
                 [m removeObject:sp];
+            else if ([i isEqualToString:@"copyrightGroup"]) {
+                NSString *v = nil;
+                dpkgPackages(&v);
+                if (v) [sp setProperty:[NSString stringWithFormat:@"AppleIDFix Classic %@\nCopyright \u00a9 2026 aronsz26 / Classic Project. All rights reserved.",
+                                                                  prettyVersion(v)] forKey:@"footerText"];
+            }
         }
         s = m;
         [self setValue:s forKey:@"_specifiers"];
@@ -182,6 +328,127 @@ static NSString *appleActivationState(void) {
             tag:0];
 }
 
+- (void)sendReport:(id)spec {
+    if (_lastReport && -[_lastReport timeIntervalSinceNow] < 60) {
+        [self ask:@"Report already sent" message:@"Please wait a minute before sending another one." ok:nil tag:0];
+        return;
+    }
+    UIAlertView *a = [[UIAlertView alloc] initWithTitle:@"Send Report?"
+        message:@"This sends the AppleIDFix Classic log, crash reports of the sign-in services, your iPhone model, "
+                @"iOS version, installed tweaks and which services are signed in to the developer. Apple IDs are masked. "
+                @"Your password, codes and tokens are never sent.\n\nWhat went wrong? (optional)"
+        delegate:self cancelButtonTitle:@"Cancel" otherButtonTitles:@"Send", nil];
+    a.alertViewStyle = UIAlertViewStylePlainTextInput;
+    [a textFieldAtIndex:0].placeholder = @"e.g. iMessage doesn't activate";
+    a.tag = kAskReport;
+    [a show];
+}
+
+// everything that goes into the report, built on a background queue
+- (NSDictionary *)reportWithNote:(NSString *)note {
+    NSString *ours = nil;
+    NSArray *pkgs = dpkgPackages(&ours);
+    NSDictionary *fs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:@"/var" error:NULL];
+    NSMutableDictionary *dev = [@{
+        @"model" : sysctlStr("hw.machine"),
+        @"ios" : [UIDevice currentDevice].systemVersion ?: @"?",
+        @"build" : sysctlStr("kern.osversion"),
+        @"language" : [NSLocale preferredLanguages].count ? [NSLocale preferredLanguages][0] : @"?",
+        @"region" : [[NSLocale currentLocale] localeIdentifier] ?: @"?",
+        @"freeMB" : @([fs[NSFileSystemFreeSize] unsignedLongLongValue] / (1024 * 1024)),
+        @"sim" : simState(),
+    } mutableCopy];
+    // sign-in states, only yes/no and status codes
+    NSMutableArray *ims = [NSMutableArray array];
+    NSDictionary *im = plistAt(@"com.apple.imservice.iMessage.plist");
+    for (id a in [im[@"Accounts"] isKindOfClass:[NSDictionary class]] ? [im[@"Accounts"] allValues] : @[]) {
+        if (![a isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *r = [a[@"Registration"] isKindOfClass:[NSDictionary class]] ? a[@"Registration"] : @{};
+        [ims addObject:[NSString stringWithFormat:@"status %@ error %@", r[@"Status"] ?: @"-", r[@"ErrorCode"] ?: @"-"]];
+    }
+    NSMutableArray *icloud = [NSMutableArray array];
+    NSArray *accs = plistAt(@"com.apple.accountsettings.plist")[@"Accounts"];
+    for (id a in [accs isKindOfClass:[NSArray class]] ? accs : @[])
+        if ([a isKindOfClass:[NSDictionary class]])
+            [icloud addObject:[NSString stringWithFormat:@"%@ (%lu services)", a[@"Short Type String"] ?: @"?",
+                                                         (unsigned long)[a[@"Enabled Dataclasses"] count]]];
+    NSDictionary *gk = plistAt(@"com.apple.gamed.plist");
+    BOOL store = NO;
+    for (NSString *k in plistAt(@"com.apple.itunesstored.plist"))
+        if ([k hasPrefix:@"ISURLBagExpire_0-"] && ![k hasPrefix:@"ISURLBagExpire_0-nil"]) store = YES;
+    NSDictionary *ours_prefs = plistAt(@"com.aronsz26.appleidfix.plist");
+    NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
+    for (NSString *k in ours_prefs) if (![k isEqualToString:@"deviceID"]) prefs[k] = [ours_prefs[k] description];
+    NSDictionary *st = @{
+        @"applePush" : _push ?: @"?",
+        @"imessage" : ims,
+        @"imessageOnline" : @([im[@"OnlineAccounts"] count]),
+        @"icloud" : icloud,
+        @"gameCenter" : [NSString stringWithFormat:@"authenticated %@, user %@", gk[@"GKHasAuthenticatedUserKeyV2"] ?: @"-",
+                                                   [gk[@"username"] length] ? @"yes" : @"no"],
+        @"store" : store ? @"signed in" : @"not signed in",
+        @"signinService" : [self signinStatus:nil],
+        @"apple" : [self appleStatus:nil],
+        @"prefs" : prefs,
+    };
+    NSMutableString *log = [NSMutableString string];
+    NSString *old = readTail(@"/var/mobile/Library/Logs/AppleIDFix.log.old", 128 * 1024);
+    if (old.length) [log appendFormat:@"==== AppleIDFix.log.old (end)\n%@\n", old];
+    NSString *cur = readTail(@"/var/mobile/Library/Logs/AppleIDFix.log", 600 * 1024);
+    [log appendFormat:@"==== AppleIDFix.log\n%@\n", cur ?: @"(none)"];
+    NSString *gk2 = readTail(@"/var/mobile/Library/Caches/GameKit/AppleIDFix.log", 64 * 1024);
+    if (gk2.length) [log appendFormat:@"==== GameKit/AppleIDFix.log\n%@\n", gk2];
+    return @{
+        @"v" : @1,
+        @"app" : @"AppleIDFix Classic",
+        @"version" : ours ?: @"?",
+        @"time" : @((long long)[[NSDate date] timeIntervalSince1970]),
+        @"note" : scrub(note ?: @""),
+        @"device" : dev,
+        @"status" : st,
+        @"packages" : pkgs,
+        @"log" : scrub(log),
+        @"crashes" : crashReports(),
+    };
+}
+
+- (void)sendReportWithNote:(NSString *)note {
+    _sending = [[UIAlertView alloc] initWithTitle:@"Sending Report…" message:nil delegate:nil cancelButtonTitle:nil otherButtonTitles:nil];
+    [_sending show];
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        NSString *rid = nil, *fail = nil;
+        @autoreleasepool {
+            NSDictionary *rep = [self reportWithNote:note];
+            NSData *js = [NSJSONSerialization dataWithJSONObject:rep options:0 error:NULL];
+            NSData *gz = js ? gzipData(js) : nil;
+            // the tweak is loaded in Preferences and has the tls client
+            int (*post)(CFDataRef, CFDataRef *) = (int (*)(CFDataRef, CFDataRef *))dlsym(RTLD_DEFAULT, "AIFPostReport");
+            CFDataRef ans = NULL;
+            int r = !gz ? -100 : !post ? -101 : post((__bridge CFDataRef)gz, &ans);
+            NSData *a = CFBridgingRelease(ans);
+            id j = a ? [NSJSONSerialization JSONObjectWithData:a options:0 error:NULL] : nil;
+            if (r == 0 && [j isKindOfClass:[NSDictionary class]] && [j[@"id"] isKindOfClass:[NSString class]]) rid = j[@"id"];
+            else if (r == 429) fail = @"Too many reports from this network. Try again later.";
+            else if (r == -101) fail = @"AppleIDFix Classic is turned off or not loaded. Turn it on, close Settings and try again.";
+            else if (r < 0) fail = [NSString stringWithFormat:@"Couldn't reach the report service (%d). Check the internet connection.", r];
+            else fail = [NSString stringWithFormat:@"The report service answered %d.", r];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [_sending dismissWithClickedButtonIndex:0 animated:NO];
+            _sending = nil;
+            if (rid) {
+                _lastReport = [NSDate date];
+                [self ask:@"Report Sent"
+                    message:[NSString stringWithFormat:@"Thanks! Your report number is\n%@\n\nMention it when you ask for help on Discord.", rid]
+                         ok:nil
+                        tag:0];
+            } else {
+                [self ask:@"Report Not Sent" message:fail ok:nil tag:0];
+            }
+        });
+    });
+}
+
 - (void)repairPush:(id)spec {
     [self ask:@"Repair Apple Push?"
         message:@"This activates your iPhone again, like after a restore.\n\n"
@@ -197,6 +464,10 @@ static NSString *appleActivationState(void) {
 
 - (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)i {
     if (i == a.cancelButtonIndex) return;
+    if (a.tag == kAskReport) {
+        [self sendReportWithNote:[a textFieldAtIndex:0].text];
+        return;
+    }
     if (a.tag == kAskRepair) {
         // don't deactivate while apple's activation is down, the iphone would hang on the activation screen
         dispatch_async(dispatch_get_global_queue(0, 0), ^{

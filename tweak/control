@@ -1,6 +1,6 @@
 Package: com.aronsz26.appleidfix
 Name: AppleIDFix Classic
-Version: 1.0~beta1
+Version: 1.0~beta1-2
 Architecture: iphoneos-arm
 Description: Sign in to iCloud, iMessage, Game Center and the App Store again on iOS 6.
 Maintainer: aronsz26
