@@ -340,6 +340,35 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
 // --- App Store / iTunes (itunesstored) ---
 static char kAIFNativeOp;   // on the ISStoreURLOperation: this is our native/fast request
 static char kAIFStoreResp;  // on the AuthenticateAttemptOperation: what native/fast answered
+static char kAIFStoreParams; // on the AuthenticateAttemptOperation: last authenticate parameters (iOS 6.0 body)
+
+// iOS 6.0 (10A403/10A407/...) differs from 6.1 (itunesstored 842.8 vs 858.20, checked in both binaries):
+//  - AuthenticateAttemptOperation has NO operation:willSendRequest: and NO operation:processData:error:.
+//    the Store hooks on them were never installed, so nothing signed or filtered the request there
+//    (and the log showed no "store willSendRequest" line although the request did go out).
+//  - _newAuthenticateAccountURLOperation sends the parameters as multipart/form-data
+//    (setMultiPartFormDataWithDictionary:), 6.1 as POST application/x-apple-plist.
+// iOS 6.0's ISURLOperation still asks its delegate for both (respondsToSelector: in _sendRequestToDelegate:
+// and _handleFinishedLoading, like PurchaseOperation uses it), so on 6.0 the tweak adds the two methods
+// as plain pass-throughs before the Store hooks are installed. then the same hooks as on 6.1 run, and the
+// willSendRequest hook turns the multipart body into the 6.1 plist body before signing it. on 6.1 both
+// methods exist, nothing is added and nothing changes.
+static BOOL g_store60;
+
+static void aifStoreWillSendPassThrough(id self, SEL _cmd, id op, id req) {}
+static id aifStoreProcessDataPassThrough(id self, SEL _cmd, id op, id data, NSError **error) { return data; }
+
+static void aifStorePrepare60(void) {
+    Class c = objc_getClass("AuthenticateAttemptOperation");
+    if (!c) return;
+    BOOL ws = class_getInstanceMethod(c, @selector(operation:willSendRequest:)) != NULL;
+    BOOL pd = class_getInstanceMethod(c, @selector(operation:processData:error:)) != NULL;
+    if (ws && pd) return;
+    if (!ws) class_addMethod(c, @selector(operation:willSendRequest:), (IMP)aifStoreWillSendPassThrough, "v@:@@");
+    if (!pd) class_addMethod(c, @selector(operation:processData:error:), (IMP)aifStoreProcessDataPassThrough, "@@:@@^@");
+    g_store60 = YES;
+    AIFLog(@"store: iOS 6.0 authenticate, added delegate methods (willSendRequest %d, processData %d)", !ws, !pd);
+}
 
 // native/fast answer -> small summary (no token values) + a copy for iOS 6 without the fields that
 // made iOS 6 fail with "Cannot connect" in nov (StoreFix6: nested subscriptionStatus/accountFlags; status
@@ -524,6 +553,24 @@ static NSString *aifSapSign(NSData *body) {
     NSString *sig = [m valueForHTTPHeaderField:@"X-Apple-ActionSignature"];
     BOOL nativeFast = [m.URL.path rangeOfString:@"native/fast"].location != NSNotFound;
     if (nativeFast) objc_setAssociatedObject(op, &kAIFNativeOp, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // iOS 6.0 built a multipart/form-data body: send the same parameters as the 6.1 plist body instead,
+    // before signing (the signature is over the exact body)
+    if (g_store60 && nativeFast && !sig.length && active(@"store") && [g_prefsBool(@"storeNativeAuth", @YES) boolValue]) {
+        NSDictionary *params = objc_getAssociatedObject(self, &kAIFStoreParams);
+        NSData *body = params ? [NSPropertyListSerialization dataWithPropertyList:params
+            format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL] : nil;
+        if (body.length) {
+            NSString *oldType = [m valueForHTTPHeaderField:@"Content-Type"];
+            m.HTTPMethod = @"POST";
+            m.HTTPBody = body;
+            [m setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
+            [m setValue:nil forHTTPHeaderField:@"Content-Length"];
+            AIFLog(@"store 6.0: body %@ -> plist (%lu)", [[oldType componentsSeparatedByString:@";"] firstObject] ?: @"none",
+                (unsigned long)body.length);
+        } else {
+            AIFLog(@"store 6.0: no authenticate parameters, body left as is");
+        }
+    }
     // iOS did not sign it: do it ourselves over the request body (device FairPlay)
     if (!sig.length && nativeFast && active(@"store") && [g_prefsBool(@"storeNativeAuth", @YES) boolValue]) {
         NSString *s = aifSapSign(m.HTTPBody);
@@ -560,6 +607,8 @@ static NSString *aifSapSign(NSData *body) {
             // is added by the retry in _sendAuthenticateRequest: (or typed behind the password).
             if (!d[@"why"]) d[@"why"] = @"signIn";
         }
+        // iOS 6.0: keep them for the plist body in operation:willSendRequest: (copy, values not logged)
+        if (g_store60) objc_setAssociatedObject(self, &kAIFStoreParams, [d copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         AIFLog(@"store authenticate params %@ (appleId %d password %d)", [d allKeys], hasId, hasPw);
     }
     return d;
@@ -1157,7 +1206,7 @@ static void tryInit(void) {
     initBag();
     initStoreBag();
     if (!st && objc_getClass("AuthenticateAttemptOperation")) {
-        st = YES; %init(Store); AIFLog(@"hooked itunesstored"); hookStoreDebugLog();
+        st = YES; aifStorePrepare60(); %init(Store); AIFLog(@"hooked itunesstored"); hookStoreDebugLog();
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, sapTestNotify,
             CFSTR("com.aronsz26.appleidfix/saptest"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     }
