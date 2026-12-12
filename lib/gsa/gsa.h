@@ -94,6 +94,7 @@ typedef struct {
     gsa_transport_fn transport;
     void *tctx;
     int last_status; // http status of the last call to the service, 0 = no answer
+    int client;      // our own version number, sent as X-AIF-Client (0 = not sent)
 } gsa_anisette_url;
 CFDictionaryRef gsa_anisette_from_url(void *ctx); // ctx = gsa_anisette_url*
 

@@ -613,11 +613,18 @@ static CFTypeRef an_call(gsa_anisette_url *a, const char *method, const char *pa
     CFMutableDictionaryRef h = NULL;
     rq.method = method;
     rq.url = url;
+    if (body || a->client) {
+        h = mdict();
+        rq.headers = h;
+    }
     if (body) {
         rq.body = gsa_json_write(body);
-        h = mdict();
         dset_s(h, "Content-Type", "application/json");
-        rq.headers = h;
+    }
+    if (a->client) {
+        char cv[16];
+        snprintf(cv, sizeof cv, "%d", a->client);
+        dset_s(h, "X-AIF-Client", cv);
     }
     *code = 0;
     int r = (a->transport ? a->transport : gsa_http_send)(a->tctx, &rq, &rs);

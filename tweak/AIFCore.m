@@ -30,6 +30,10 @@ static NSDictionary *g_prefs;
 static NSMutableDictionary *g_cache; // key -> @{pet, exp, adsid}
 static NSMutableDictionary *g_bad;   // key -> until (apple said wrong password)
 #define AIF_BAD_PW_WAIT 900
+// apple locked the account: leave it alone in every process. user hash -> until, no id or password inside
+#define AIF_LOCKED_WAIT 900
+#define AIF_LOCKED_FILE @"/var/mobile/Library/Caches/GameKit/aif-locked.plist"
+static NSMutableDictionary *g_locked;
 static dispatch_queue_t g_gsaq;
 
 // sandboxed daemons (gamed) cannot read /var/mobile/Library/Preferences, but they can read their
@@ -73,6 +77,8 @@ static id prefsLock(void) {
     dispatch_once(&o, ^{ l = [NSObject new]; });
     return l;
 }
+
+static NSString *ask2(NSString *title, NSString *msg, BOOL field, BOOL info);
 
 static id pref(NSString *k, id def) {
     NSDictionary *p;
@@ -121,6 +127,19 @@ void AIFLog(NSString *fmt, ...) {
     }
 }
 
+// the service can't know where the device is and always says UTC. send the device's real time zone, in the
+// same short form ios and macos use ("GMT+1", "PST"). goes to apple only, our service never sees it.
+static NSDictionary *withTimeZone(NSDictionary *an) {
+    Class tz = NSClassFromString(@"NSTimeZone");  // other framework on iOS 6 than in the sdk
+    [tz resetSystemTimeZone];
+    NSString *ab = [[tz systemTimeZone] abbreviation];
+    if (!an || !ab.length) return an;
+    NSMutableDictionary *m = [an mutableCopy];
+    for (NSString *k in an)
+        if ([k caseInsensitiveCompare:@"X-Apple-I-TimeZone"] == NSOrderedSame) m[k] = ab;
+    return m;
+}
+
 NSDictionary *AIFAnisette(void) {
     NSString *url = AIF_DEFAULT_ANISETTE;
 #ifdef DEBUG
@@ -129,6 +148,7 @@ NSDictionary *AIFAnisette(void) {
 #endif
     gsa_anisette_url au;  // per call, several threads fetch at once
     memset(&au, 0, sizeof au);
+    au.client = AIF_CLIENT;
     snprintf(au.url, sizeof au.url, "%s", url.UTF8String);
     // per-device service (our public one): the first call may provision this device's identity,
     // which sends two requests straight to gsa.apple.com
@@ -140,7 +160,15 @@ NSDictionary *AIFAnisette(void) {
     }
     NSDictionary *an = CFBridgingRelease(gsa_anisette_from_url(&au));
     if (!an) AIFLog(@"anisette: none (service status %d)", au.last_status);
-    return an;
+    if (au.last_status == 426) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                ask2(@"Update AppleIDFix Classic", @"This version can't sign in anymore. Please install the update in Cydia, then try again.", NO, YES);
+            });
+        });
+    }
+    return withTimeZone(an);
 }
 
 void AIFDecorate(NSMutableURLRequest *r) {
@@ -165,11 +193,11 @@ static CFDictionaryRef anisette_cb(void *ctx) {
 // sandboxed daemons (gamed) may not open a CFUserNotification. they hand the question to SpringBoard:
 // request file in gamed's cache folder (both can reach it), darwin notification, answer file back.
 #define AIF_ASK_DIR @"/var/mobile/Library/Caches/GameKit"
-static NSString *askViaSpringBoard(NSString *title, NSString *msg, BOOL field) {
+static NSString *askViaSpringBoard(NSString *title, NSString *msg, BOOL field, BOOL info) {
     NSString *rid = [[NSUUID UUID] UUIDString];
     NSString *req = [AIF_ASK_DIR stringByAppendingPathComponent:@"aif-ask.plist"];
     NSString *ans = [AIF_ASK_DIR stringByAppendingPathComponent:[NSString stringWithFormat:@"aif-answer-%@.plist", rid]];
-    if (![@{@"id": rid, @"title": title, @"message": msg, @"field": @(field), @"t": @(time(NULL))} writeToFile:req atomically:YES]) {
+    if (![@{@"id": rid, @"title": title, @"message": msg, @"field": @(field), @"info": @(info), @"t": @(time(NULL))} writeToFile:req atomically:YES]) {
         AIFLog(@"ask: cannot write request");
         return nil;
     }
@@ -186,23 +214,25 @@ static NSString *askViaSpringBoard(NSString *title, NSString *msg, BOOL field) {
     return nil;
 }
 
-static NSString *ask(NSString *title, NSString *msg, BOOL field) {
+// info: only an OK button
+static NSString *ask2(NSString *title, NSString *msg, BOOL field, BOOL info) {
     // gamed is sandboxed, its alerts never show up
-    if ([[NSProcessInfo processInfo].processName isEqualToString:@"gamed"]) return askViaSpringBoard(title, msg, field);
+    if ([[NSProcessInfo processInfo].processName isEqualToString:@"gamed"]) return askViaSpringBoard(title, msg, field, info);
     NSMutableDictionary *d = [@{
         (__bridge id)kCFUserNotificationAlertHeaderKey: title,
         (__bridge id)kCFUserNotificationAlertMessageKey: msg,
         (__bridge id)kCFUserNotificationDefaultButtonTitleKey: @"OK",
         (__bridge id)kCFUserNotificationAlternateButtonTitleKey: @"Cancel",
     } mutableCopy];
+    if (info) [d removeObjectForKey:(__bridge id)kCFUserNotificationAlternateButtonTitleKey];
     if (field) d[(__bridge id)kCFUserNotificationTextFieldTitlesKey] = @[@"Code"];
     SInt32 err = 0;
     CFUserNotificationRef n = CFUserNotificationCreate(NULL, 180, kCFUserNotificationPlainAlertLevel, &err, (__bridge CFDictionaryRef)d);
-    if (!n) return askViaSpringBoard(title, msg, field);
+    if (!n) return askViaSpringBoard(title, msg, field, info);
     CFOptionFlags resp = 0;
     if (CFUserNotificationReceiveResponse(n, 180, &resp) != 0) {
         CFRelease(n);
-        return askViaSpringBoard(title, msg, field);
+        return askViaSpringBoard(title, msg, field, info);
     }
     NSString *v = nil;
     if ((resp & 3) == kCFUserNotificationDefaultResponse)
@@ -210,6 +240,8 @@ static NSString *ask(NSString *title, NSString *msg, BOOL field) {
     CFRelease(n);
     return v;
 }
+
+static NSString *ask(NSString *title, NSString *msg, BOOL field) { return ask2(title, msg, field, NO); }
 
 NSString *AIFAskUser(NSString *title, NSString *msg, BOOL field) {
     return ask(title, msg, field);
@@ -225,6 +257,32 @@ static NSString *cacheKey(NSString *user, NSString *pw) {
 }
 
 static void petLogin(NSString *user, NSString *password, NSString *key);
+
+static double lockedLeft(NSString *user) {
+    NSString *k = cacheKey(user, @"");
+    @synchronized(g_cache) {
+        double u = [g_locked[k] doubleValue];
+        id f = [NSDictionary dictionaryWithContentsOfFile:AIF_LOCKED_FILE][k];
+        if ([f isKindOfClass:[NSNumber class]]) u = MAX(u, [f doubleValue]);
+        double left = u - CFAbsoluteTimeGetCurrent();
+        return left > 0 && left <= AIF_LOCKED_WAIT ? left : 0;  // clock changes must not block forever
+    }
+}
+
+static void setLocked(NSString *user) {
+    @synchronized(g_cache) {
+        NSNumber *until = @(CFAbsoluteTimeGetCurrent() + AIF_LOCKED_WAIT);
+        g_locked[cacheKey(user, @"")] = until;
+        NSMutableDictionary *f = [NSMutableDictionary dictionaryWithContentsOfFile:AIF_LOCKED_FILE] ?: [NSMutableDictionary dictionary];
+        f[cacheKey(user, @"")] = until;
+        if (![f writeToFile:AIF_LOCKED_FILE atomically:YES]) AIFLog(@"locked: no shared note, only this process waits");
+    }
+    // ios itself only says "incorrect password" here
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        ask2(@"Apple Account Locked", [NSString stringWithFormat:@"Apple locked %@ for security reasons. Your password may still be correct.\n\n"
+            @"Unlock it at iforgot.apple.com on another device. Then wait 15 minutes before you sign in here again.", user], NO, YES);
+    });
+}
 
 static NSString *cachedPet(NSString *user, NSString *password) {
     @synchronized(g_cache) {
@@ -243,10 +301,17 @@ NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout) {
     dispatch_once(&once, ^{
         g_cache = [NSMutableDictionary new];
         g_bad = [NSMutableDictionary new];
+        g_locked = [NSMutableDictionary new];
         g_gsaq = dispatch_queue_create("aif.gsa", NULL);
     });
     NSString *hit = cachedPet(user, password);
     if (hit) return hit;
+
+    double locked = lockedLeft(user);
+    if (locked > 0) {
+        AIFLog(@"apple locked this account, not trying (%.0f s left)", locked);
+        return nil;
+    }
 
     NSString *key = cacheKey(user, password);
     // daemons retry on their own (our dead end looks like a network error to them). every retry with
@@ -254,7 +319,7 @@ NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout) {
     @synchronized(g_cache) {
         double left = [g_bad[key] doubleValue] - CFAbsoluteTimeGetCurrent();
         if (left > 0) {
-            AIFLog(@"same wrong password again, not trying (%.0f s left)", left);
+            AIFLog(@"failed a moment ago, not trying again yet (%.0f s left)", left);
             return nil;
         }
     }
@@ -276,6 +341,10 @@ NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout) {
     }
     dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
     return cachedPet(user, password);
+}
+
+BOOL AIFHasPet(NSString *user, NSString *password) {
+    return user.length && password.length && g_cache && cachedPet(user, password) != nil;
 }
 
 NSString *AIFPetFor(NSString *user, NSString *password) {
@@ -313,7 +382,16 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
             }
             if (code.length && gsa_2fa_submit_code(s, code.UTF8String) == GSA_OK) r = gsa_login(s, pw.UTF8String);
         } else if (r == GSA_NEED_2FA_SMS) {
-            if (!code && gsa_sms_request(s, 1) == GSA_OK)
+            int sr = code ? GSA_OK : gsa_sms_request(s, 1);
+            if (sr != GSA_OK) {
+                // ios would only say "can't connect", and its daemons try again and again
+                AIFLog(@"sms code: apple didn't send one (%s, ec %ld)", gsa_strerror(sr), gsa_last_ec(s));
+                @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT); }
+                dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                    ask2(@"Text Message Codes", [NSString stringWithFormat:@"%@ gets its verification codes by text message. AppleIDFix Classic can't do that yet.\n\n"
+                        @"It works with an Apple account that is also signed in on a newer iPhone, iPad or Mac.", user], NO, YES);
+                });
+            } else if (!code)
                 code = ask(@"Apple ID Verification", [NSString stringWithFormat:@"Enter the verification code sent by text message for %@.", user], YES);
             if (code.length && gsa_sms_submit(s, 1, code.UTF8String) == GSA_OK) r = gsa_login(s, pw.UTF8String);
         }
@@ -325,6 +403,8 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
         } else {
             long ec = gsa_last_ec(s);
             AIFLog(@"no pet: %s ec %ld %s", gsa_strerror(r), ec, gsa_last_em(s));
+            // -20209 / -20751: locked by apple. the daemons would go on trying for minutes
+            if (r == GSA_ERR_SERVER && (ec == -20209 || ec == -20751)) setLocked(user);
             // -22406 / -20101: apple id or password wrong
             if (r == GSA_ERR_SERVER && (ec == -22406 || ec == -20101))
                 @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT); }

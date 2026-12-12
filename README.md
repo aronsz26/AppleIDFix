@@ -56,16 +56,23 @@ iOS 6.1.4. Needs Cydia Substrate and PreferenceLoader.
 ## Installation
 
 Add the Classic Project Cydia source `http://cydia.classicproject.app/` and install AppleIDFix Classic.
-The current version is 1.0 beta 1.
+The current version is 1.0 beta 2.
+
+**Update from beta 1 before you sign in.** Some accounts got locked after signing in with the first beta. It could send a
+wrong password to Apple in the background when iCloud kept asking for the password. That is fixed, but we can't rule out
+other reasons. Use a second Apple account, not your main one. Beta 1 can't sign in anymore.
 
 ## Known limitations
 
 - FaceTime doesn't work yet (the switch stays off, see above).
 - When Apple's own servers are down, AppleIDFix Classic can't help. Apple's System Status page shows it.
 - Settings may keep showing "Waiting for activation…" under iMessage while iMessage works.
-- Buying paid apps and codes by text message are not tested yet.
+- Verification codes by text message don't work yet, the tweak tells you when an account needs them.
+- Settings › iCloud can say "Verification failed".
+- Buying paid apps is not tested yet.
 - Apps that never had a version for iOS 6 can't be downloaded.
-- Apple locks an Apple ID after too many wrong passwords or codes. Try as few times as possible.
+- Apple locks an Apple ID after too many wrong passwords or codes, and sometimes for other security reasons. Try as few
+  times as possible. When Apple says an account is locked, the tweak tells you and stops trying for 15 minutes.
 
 ## Building
 
@@ -88,7 +95,7 @@ The code is here to read and check; building and sharing your own version needs 
 ## How it works
 
 - `lib/gsa` is a small GrandSlam client in C (SRP-6a, two-factor, tokens) on top of mbedTLS.
-- Apple wants device data called anisette with every GrandSlam sign-in, which iOS 6 can't make. The tweak gets it from a sign-in service, using a random ID made up for the device. The service never sees the Apple ID, password or codes. Those go from the iPhone straight to Apple.
+- Apple wants device data called anisette with every GrandSlam sign-in, which iOS 6 can't make. The tweak gets it from a sign-in service, using a random ID made up for the device and the version of the tweak (old versions are refused). The service never sees the Apple ID, password or codes. Those go from the iPhone straight to Apple.
 - The tweak hooks the places where iOS 6 is about to send the password (accountsd and Settings, `loginDelegates` on setup.icloud.com, imagent, gamed), signs in with GrandSlam and puts the token in.
 - Apple Push: a small helper (`aif-push`) asks lockdownd for the activation identity the same way apsd does and,
   only when it is missing, backs up the activation files and deactivates through lockdownd.

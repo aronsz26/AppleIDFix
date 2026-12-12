@@ -15,6 +15,9 @@
 - (id)urlRequest;
 @end
 @interface AAAuthenticateRequest : AARequest
+- (id)initWithUsername:(NSString *)user password:(NSString *)password;
+@end
+@interface AAUpdateProvisioningRequest : AARequest
 @end
 @interface AASetupAssistantDelegateTokenFetchRequest : AARequest
 @end
@@ -145,6 +148,85 @@ static void deadEnd(NSMutableURLRequest *m, NSString *why) {
 }
 %end
 
+// get_account_settings signs in with "dsid:token". without a token ios falls back to "apple id:password",
+// and without a saved password that is literally "(null)": a wrong password for apple, every time the
+// icloud page opens. never let that out.
+static BOOL aifIsDsid(NSString *u) {
+    return u.length && [u rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
+}
+
+%hook AAUpdateProvisioningRequest
+- (id)urlRequest {
+    NSMutableURLRequest *m = %orig;
+    NSString *u = nil, *p = nil;
+    if (![m isKindOfClass:MReq()] || !AIFParseBasic([m valueForHTTPHeaderField:@"Authorization"], &u, &p)) return m;
+    BOOL empty = !p.length || [p isEqualToString:@"(null)"];
+    AIFLog(@"account settings: %@ auth%@", aifIsDsid(u) ? @"token" : @"password", empty ? @", but it's empty" : @"");
+    if (!active(@"icloud")) return m;
+    if (aifIsDsid(u) && !empty) {
+        // sign-in service down: without its data apple says 401 and ios asks for a password it can't use.
+        // a network error is the honest answer then
+        if (![NSThread isMainThread] && ![m valueForHTTPHeaderField:@"X-Apple-I-MD"]) deadEnd(m, @"account settings, no anisette");
+        return m;
+    }
+    // only a pet that's already there, opening a settings page must not start a login
+    NSString *pet = !empty && AIFHasPet(u, p) ? AIFPetFor(u, p) : nil;
+    if (pet) [m setValue:AIFMakeBasic(u, pet) forHTTPHeaderField:@"Authorization"];
+    else deadEnd(m, @"account settings");
+    return m;
+}
+%end
+
+// apple doesn't put the icloud token into loginDelegates any more (mobileme: status 1 "exception while
+// creating delegate account"). ios saves the answer anyway, drops the token it had and asks for the password
+// again every time. /setup/authenticate still hands it out, so get it there and put it into the answer.
+static NSString *g_dlUser, *g_dlPw;  // only between the request and its answer
+static NSObject *dlLock(void) { static NSObject *l; static dispatch_once_t o; dispatch_once(&o, ^{ l = [NSObject new]; }); return l; }
+
+static NSDictionary *aifICloudLogin(NSString *user, NSString *pw) {
+    Class c = objc_getClass("AAAuthenticateRequest");
+    // never a second gsa login for this, only with the pet that's already there
+    if (!c || !AIFHasPet(user, pw)) return nil;
+    NSMutableURLRequest *m = [[(AAAuthenticateRequest *)[c alloc] initWithUsername:user password:pw] urlRequest];
+    if (![m isKindOfClass:MReq()] || ![m.URL.scheme isEqualToString:@"https"] || !appleHost(m.URL)) return nil;
+    m.timeoutInterval = [NSThread isMainThread] ? 8 : 15;
+    NSHTTPURLResponse *r = nil;
+    NSData *d = [NSClassFromString(@"NSURLConnection") sendSynchronousRequest:m returningResponse:&r error:NULL];
+    id p = d.length ? [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL] : nil;
+    AIFLog(@"icloud token: authenticate -> %ld", (long)([r respondsToSelector:@selector(statusCode)] ? r.statusCode : -1));
+    return [p isKindOfClass:[NSDictionary class]] ? p : nil;
+}
+
+static NSData *aifAddICloudToken(NSData *data) {
+    NSString *user, *pw;
+    @synchronized(dlLock()) { user = g_dlUser; pw = g_dlPw; g_dlUser = g_dlPw = nil; }
+    if (!user || !pw || !data.length) return data;
+    NSMutableDictionary *d = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListMutableContainers format:NULL error:NULL];
+    if (![d isKindOfClass:[NSMutableDictionary class]] || [[d[@"status"] description] intValue] != 0) return data;
+    NSMutableDictionary *del = d[@"delegates"];
+    if (![del isKindOfClass:[NSMutableDictionary class]]) return data;
+    NSDictionary *mm = del[@"com.apple.mobileme"];
+    if (![mm isKindOfClass:[NSDictionary class]]) return data;  // not asked for
+    id sd = mm[@"service-data"], t = [sd isKindOfClass:[NSDictionary class]] ? sd[@"tokens"] : nil;
+    if ([t isKindOfClass:[NSDictionary class]] && [t[@"mmeAuthToken"] length]) return data;
+
+    NSDictionary *a = aifICloudLogin(user, pw);
+    NSDictionary *tokens = a[@"tokens"], *info = a[@"appleAccountInfo"];
+    if (![tokens isKindOfClass:[NSDictionary class]] || ![tokens[@"mmeAuthToken"] isKindOfClass:[NSString class]] || ![tokens[@"mmeAuthToken"] length]) {
+        AIFLog(@"icloud token: none, answer left alone");
+        return data;
+    }
+    if (![info isKindOfClass:[NSDictionary class]]) info = nil;
+    NSString *mine = [info[@"dsPrsID"] description], *theirs = [d[@"dsid"] description];
+    if (mine.length && theirs.length && ![mine isEqualToString:theirs]) { AIFLog(@"icloud token: other account, not used"); return data; }
+    NSMutableDictionary *s = [@{@"tokens": tokens} mutableCopy];
+    if (info) s[@"appleAccountInfo"] = info;
+    del[@"com.apple.mobileme"] = @{@"status": @0, @"service-data": s};
+    NSData *out = [NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+    AIFLog(@"icloud token: added to the loginDelegates answer %d", out != nil);
+    return out ?: data;
+}
+
 // loginDelegates (iOS 6) and createDelegateAccounts (iOS 5 + 6) carry the password in the plist body
 static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
     if (![m isKindOfClass:MReq()] || !m.HTTPBody) return;
@@ -182,6 +264,7 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
     if (!active(@"icloud") || !u || !p) return;
     NSString *pet = AIFPetFor(u, p);
     if (!pet) { deadEnd(m, what); return; }
+    if ([what isEqualToString:@"loginDelegates"]) @synchronized(dlLock()) { g_dlUser = [u copy]; g_dlPw = [p copy]; }
     d[@"password"] = pet;
     m.HTTPBody = [NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
 }
@@ -203,13 +286,15 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
 }
 - (void)connection:(NSURLConnection *)c didFailWithError:(NSError *)e {
     AIFLog(@"<- failed %@: %@", c.originalRequest.URL.path, e);
+    if ([c.originalRequest.URL.path hasSuffix:@"loginDelegates"]) @synchronized(dlLock()) { g_dlUser = g_dlPw = nil; }
     %orig;
 }
 %end
 
 %hook AAResponse
 - (id)initWithHTTPResponse:(id)resp data:(NSData *)data bodyIsPlist:(BOOL)plist {
-    id r = %orig;
+    if (plist && [resp respondsToSelector:@selector(URL)] && [[[resp URL] path] hasSuffix:@"loginDelegates"]) data = aifAddICloudToken(data);
+    id r = %orig(resp, data, plist);
     if (plist && data.length) {
         id d = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:NULL];
         if ([d isKindOfClass:[NSDictionary class]]) {
@@ -217,6 +302,9 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
             for (NSString *k in @[@"status", @"status-message", @"statusMessage", @"error", @"title", @"message"])
                 if (d[k]) [msgs addObject:[NSString stringWithFormat:@"%@=%@", k, d[k]]];
             AIFLog(@"   body keys %@ %@", [[d allKeys] componentsJoinedByString:@","], [msgs componentsJoinedByString:@" "]);
+#ifdef DEBUG
+            AIFDebugBody(d);
+#endif
         }
     } else {
         AIFLog(@"   body %lu bytes (plist %d)", (unsigned long)data.length, plist);
@@ -684,6 +772,27 @@ static const uint8_t kAIFEVRoots[2][CC_SHA1_DIGEST_LENGTH] = {
     {0x7e,0x04,0xde,0x89,0x6a,0x3e,0x66,0x6d,0x00,0xe6,0x87,0xd3,0x3f,0xfa,0xd9,0x3b,0xe8,0x3d,0x34,0x9e},
 };
 
+static BOOL aifChainsToG2Only(SecCertificateRef leaf, SecCertificateRef ca) {
+    if (!leaf || !ca) return NO;
+    SecCertificateRef g2 = SecCertificateCreateWithData(NULL,
+        (__bridge CFDataRef)[NSData dataWithBytes:aif_root_g2 length:aif_root_g2_len]);
+    SecPolicyRef pol = SecPolicyCreateBasicX509();
+    SecTrustRef t = NULL;
+    BOOL ok = NO;
+    NSArray *certs = @[(__bridge id)leaf, (__bridge id)ca];
+    if (g2 && pol && SecTrustCreateWithCertificates((__bridge CFArrayRef)certs, pol, &t) == errSecSuccess && t) {
+        SecTrustSetAnchorCertificates(t, (__bridge CFArrayRef)@[(__bridge id)g2]);
+        SecTrustSetAnchorCertificatesOnly(t, true);
+        SecTrustResultType r = 0;
+        ok = SecTrustEvaluate(t, &r) == errSecSuccess && (r == kSecTrustResultProceed || r == kSecTrustResultUnspecified);
+        AIFLog(@"store tls: short chain, G2-only check %d (%d)", ok, (int)r);
+    }
+    if (t) CFRelease(t);
+    if (pol) CFRelease(pol);
+    if (g2) CFRelease(g2);
+    return ok;
+}
+
 static BOOL aifAppleEVChain(SecTrustRef trust) {
     SecTrustResultType r = 0;
     if (!trust || SecTrustEvaluate(trust, &r) != errSecSuccess ||
@@ -692,13 +801,21 @@ static BOOL aifAppleEVChain(SecTrustRef trust) {
         return NO;
     }
     CFIndex n = SecTrustGetCertificateCount(trust);
-    if (n < 3) { AIFLog(@"store tls: chain too short (%ld)", (long)n); return NO; }
+    if (n < 2) { AIFLog(@"store tls: chain too short (%ld)", (long)n); return NO; }
     NSString *leaf = CFBridgingRelease(SecCertificateCopySubjectSummary(SecTrustGetCertificateAtIndex(trust, 0)));
     NSString *ca = CFBridgingRelease(SecCertificateCopySubjectSummary(SecTrustGetCertificateAtIndex(trust, 1)));
-    NSData *root = CFBridgingRelease(SecCertificateCopyData(SecTrustGetCertificateAtIndex(trust, n - 1)));
-    uint8_t h[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1(root.bytes, (CC_LONG)root.length, h);
-    BOOL digicert = !memcmp(h, kAIFEVRoots[0], sizeof h) || !memcmp(h, kAIFEVRoots[1], sizeof h);
+    BOOL digicert;
+    if (n >= 3) {
+        NSData *root = CFBridgingRelease(SecCertificateCopyData(SecTrustGetCertificateAtIndex(trust, n - 1)));
+        uint8_t h[CC_SHA1_DIGEST_LENGTH];
+        CC_SHA1(root.bytes, (CC_LONG)root.length, h);
+        digicert = !memcmp(h, kAIFEVRoots[0], sizeof h) || !memcmp(h, kAIFEVRoots[1], sizeof h);
+    } else {
+        // since 11.12. some store hosts send only leaf + intermediate, and iOS 6 does not list the
+        // TrustStore root in the chain. so the root is not visible: check leaf + intermediate again
+        // with DigiCert G2 as the ONLY anchor. passes only if the intermediate is really signed by G2.
+        digicert = aifChainsToG2Only(SecTrustGetCertificateAtIndex(trust, 0), SecTrustGetCertificateAtIndex(trust, 1));
+    }
     NSString *l = leaf.lowercaseString;
     BOOL apple = [l isEqualToString:@"apple.com"] || [l hasSuffix:@".apple.com"] || [l hasSuffix:@".mzstatic.com"];
     BOOL appleEV = [ca hasPrefix:@"Apple Public EV Server"];
@@ -1195,6 +1312,9 @@ static void initStoreBag(void) {
 // IMDAppleServices and friends get loaded late, so hook when the class shows up
 static void tryInit(void) {
     forceVerboseLog();
+#ifdef DEBUG
+    AIFDebugInit();
+#endif
     static BOOL aa, ids, gk, st;
     if (!aa && objc_getClass("AARequest")) { aa = YES; %init(AA); AIFLog(@"hooked AppleAccount"); }
     if (!ids && objc_getClass("IMDAppleIDRegistrationCenter") && objc_getClass("FTProfileAuthenticationMessage")) { ids = YES; %init(IDS); AIFLog(@"hooked IDS"); }
@@ -1262,8 +1382,9 @@ static void sbAsk(CFNotificationCenterRef c, void *o, CFStringRef n, const void 
         AIFAsk *d = [AIFAsk new];
         d.rid = r[@"id"];
         d.field = [r[@"field"] boolValue];
+        BOOL info = [r[@"info"] boolValue];
         id<AIFAlertish> a = [(id<AIFAlertish>)[AV alloc] initWithTitle:r[@"title"] message:r[@"message"] delegate:d
-                                                      cancelButtonTitle:@"Cancel" otherButtonTitles:@"OK", nil];
+                                                      cancelButtonTitle:info ? @"OK" : @"Cancel" otherButtonTitles:info ? nil : @"OK", nil];
         if (d.field) {
             [a setAlertViewStyle:2];  // UIAlertViewStylePlainTextInput
             id<AIFAlertish> t = [a textFieldAtIndex:0];

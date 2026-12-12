@@ -4,6 +4,8 @@
 
 #define AIF_DOMAIN "com.aronsz26.appleidfix"
 // public per-device anisette service (the only one; debug builds can override it with the anisetteURL pref)
+// sent to our service. it refuses versions below its AIF_MIN_CLIENT (426), raise this with every release
+#define AIF_CLIENT 9
 #define AIF_DEFAULT_ANISETTE @"https://anisette.classicproject.app/"
 
 #ifdef __cplusplus
@@ -14,6 +16,11 @@ void AIFLoadPrefs(void);
 BOOL AIFEnabled(void);          // master switch, default on
 BOOL AIFServiceOn(NSString *k); // icloud, ids, gamecenter, store
 NSString *AIFMask(NSString *s);
+#ifdef DEBUG
+// AIFDebug.m: iCloud token tracing, debug builds only
+void AIFDebugInit(void);
+void AIFDebugBody(NSDictionary *d);
+#endif
 void AIFLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 
 // fresh anisette headers from the configured server, nil if none
@@ -25,6 +32,7 @@ void AIFDecorate(NSMutableURLRequest *r);
 NSString *AIFPetFor(NSString *user, NSString *password);
 NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout);
 NSString *AIFAdsidFor(NSString *user);
+BOOL AIFHasPet(NSString *user, NSString *password);  // a fresh one is there, no login needed
 
 // alert with OK/Cancel (and a code field), blocks up to 180 s; nil on cancel. not on the main thread
 NSString *AIFAskUser(NSString *title, NSString *msg, BOOL field);
