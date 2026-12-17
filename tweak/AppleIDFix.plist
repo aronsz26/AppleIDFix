@@ -1,1 +1,1 @@
-{ Filter = { Executables = ( "Preferences", "Setup", "SpringBoard", "accountsd", "imagent", "apsd", "gamed", "itunesstored", "AppStore", "MobileStore" ); }; }
+{ Filter = { Executables = ( "Preferences", "Setup", "SpringBoard", "accountsd", "imagent", "apsd", "gamed", "itunesstored", "AppStore", "MobileStore", "FindMyiPhone", "FindMyFriends", "aosnotifyd" ); }; }

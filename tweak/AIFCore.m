@@ -118,6 +118,11 @@ void AIFLog(NSString *fmt, ...) {
         }
         f = fopen(paths[i], "a");
     }
+    // sandboxed apps (find my friends in /var/mobile/Applications): the app's own Library/Caches
+    if (!f) {
+        NSString *own = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/AppleIDFix.log"];
+        f = fopen(own.fileSystemRepresentation, "a");
+    }
     if (f) {
         time_t t = time(NULL);
         char ts[16];

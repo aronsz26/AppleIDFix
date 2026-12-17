@@ -10,6 +10,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import "RootG2.h"
 #import "AIFCore.h"
+void AIFInstallFindMy(BOOL daemon, BOOL friends);
 
 @interface AARequest : NSObject
 - (id)urlRequest;
@@ -902,6 +903,27 @@ static NSString *aifCompact(id o) {
     return s.length > 300 ? [[s substringToIndex:300] stringByAppendingString:@"..."] : s;
 }
 
+// --- aosnotifyd: find my device registration ---
+// the account settings now say "production", aosnotifyd only knows "Production" and then never registers
+// this device for find my (same fix as GSAPort's FindMyRegX)
+@interface AOSFindBaseAccount : NSObject
+@end
+%group FMIPReg
+%hook AOSFindBaseAccount
+- (id)apsEnvironmentConstant {
+    NSString *raw = [(id)self valueForKey:@"apsEnvironment"];
+    NSDictionary *fix = @{@"production": @"Production", @"development": @"Development", @"demo": @"Demo"};
+    if ([raw isKindOfClass:[NSString class]] && fix[raw]) {
+        AIFLog(@"find my device: aps environment %@ -> %@", raw, fix[raw]);
+        [(id)self setValue:fix[raw] forKey:@"apsEnvironment"];
+    }
+    id r = %orig;
+    AIFLog(@"find my device: aps environment constant %@", r);
+    return r;
+}
+%end
+%end
+
 %group StoreCaps
 
 %hook ISDevice
@@ -914,6 +936,238 @@ static NSString *aifCompact(id o) {
     AIFLog(@"store caps: required %@ | mismatched %@ -> %@", aifCompact(caps), aifCompact(mis),
         on ? @"let apple's server decide" : @"blocked");
     return on ? YES : ok;
+}
+%end
+
+%end
+
+// --- store search (AppStore, MobileStore, itunesstored) ---
+// apple answers the app search of the old ipad store (X-Apple-Store-Front platform 15 = iPad on iOS 6,
+// also 20 = iPad on iOS 7) with 404 "newNullResponse" today, the page stays empty and the store says
+// "Cannot connect to iTunes Store". hints, music and book search still work there, and the same app
+// search for the iOS 6 iPhone (platform 16) returns results as an iOS 6 (dv6) page. so only for the app
+// search the platform 15 becomes 16; the answer sets no store front, everything else stays iPad.
+// pref storeSearchFix, default on. storeSearchPlatform (debug, default 0) pretends another platform first,
+// to reproduce the iPad on an iPhone. the log keeps only host, path, query names and a few harmless
+// values (media, clientApplication, entity), never the search term or ids.
+static char kAIFSearchOp, kAIFSearchBytes;
+
+static BOOL aifSearchFixOn(void) {
+    return active(@"store") && [g_prefsBool(@"storeSearchFix", @YES) boolValue];
+}
+
+static NSDictionary *aifQuery(NSURL *u) {
+    NSMutableDictionary *q = [NSMutableDictionary dictionary];
+    for (NSString *kv in [u.query componentsSeparatedByString:@"&"]) {
+        NSRange r = [kv rangeOfString:@"="];
+        NSString *k = r.location == NSNotFound ? kv : [kv substringToIndex:r.location];
+        NSString *v = r.location == NSNotFound ? @"" : [kv substringFromIndex:r.location + 1];
+        if (k.length) q[k.lowercaseString] = v;
+    }
+    return q;
+}
+
+// anything search (pages, api) on apple's store hosts, hints left out (one per key press)
+static BOOL aifIsSearchURL(NSURL *u) {
+    NSString *h = u.host.lowercaseString, *p = u.path.lowercaseString;
+    if (![h hasSuffix:@"apple.com"] || [p rangeOfString:@"hints"].location != NSNotFound) return NO;
+    // pages and api; the htmlResources scripts of the search host are no search
+    return [p rangeOfString:@"search"].location != NSNotFound && [p rangeOfString:@"/htmlresources/"].location == NSNotFound;
+}
+
+// every search page except the ones that still work on platform 15 (music, books, podcasts, itunes u):
+// tapping a hint sends media=software, typing + search on the ipad may send other or no media
+static BOOL aifSearchNeedsFix(NSURL *u) {
+    if (!aifIsSearchURL(u) || ![u.lastPathComponent.lowercaseString hasPrefix:@"search"]) return NO;
+    NSDictionary *q = aifQuery(u);
+    NSSet *works = [NSSet setWithObjects:@"wifi-music", @"ebooks", @"podcasts", @"itunesu",
+        @"allwithringtone", @"music", @"ebook", @"podcast", @"audiobook", nil];
+    NSString *m = [q[@"media"] lowercaseString], *ca = [q[@"clientapplication"] lowercaseString];
+    if ([ca isEqualToString:@"software"] || [m isEqualToString:@"software"]) return YES;
+    return !(m && [works containsObject:m]) && !(ca && [works containsObject:ca]);
+}
+
+static NSString *aifSafeURL(NSURL *u) {
+    if (!u) return @"(no url)";
+    NSMutableArray *parts = [NSMutableArray array];
+    NSSet *keep = [NSSet setWithObjects:@"media", @"clientapplication", @"entity", @"restrict", @"submit", @"src", nil];
+    for (NSString *kv in [u.query componentsSeparatedByString:@"&"]) {
+        NSRange r = [kv rangeOfString:@"="];
+        NSString *k = r.location == NSNotFound ? kv : [kv substringToIndex:r.location];
+        NSString *v = r.location == NSNotFound ? @"" : [kv substringFromIndex:r.location + 1];
+        if (!k.length) continue;
+        if ([keep containsObject:k.lowercaseString] && v.length <= 24) [parts addObject:[NSString stringWithFormat:@"%@=%@", k, v]];
+        else [parts addObject:k];
+    }
+    return [NSString stringWithFormat:@"%@://%@%@%@%@", u.scheme, u.host, u.path, parts.count ? @"?" : @"",
+        [parts componentsJoinedByString:@"&"]];
+}
+
+// "143441-1,15" -> 15, else 0
+static NSInteger aifFrontPlatform(NSString *sf) {
+    NSRange c = [sf rangeOfString:@"," options:NSBackwardsSearch];
+    return c.location == NSNotFound ? 0 : [[sf substringFromIndex:c.location + 1] integerValue];
+}
+
+static NSString *aifFrontWithPlatform(NSString *sf, NSInteger p) {
+    NSRange c = [sf rangeOfString:@"," options:NSBackwardsSearch];
+    if (c.location == NSNotFound) return sf;
+    // keep anything after the number (older formats have " t:..." parts)
+    NSString *rest = [sf substringFromIndex:c.location + 1];
+    NSUInteger n = 0;
+    while (n < rest.length && [[NSCharacterSet decimalDigitCharacterSet] characterIsMember:[rest characterAtIndex:n]]) n++;
+    return [NSString stringWithFormat:@"%@,%ld%@", [sf substringToIndex:c.location], (long)p, [rest substringFromIndex:n]];
+}
+
+static NSString *aifOpURL(id op) {
+    NSURL *u = [op respondsToSelector:@selector(_activeURL)] ? [op performSelector:@selector(_activeURL)] : nil;
+    if (!u && [op respondsToSelector:@selector(response)]) u = [[op performSelector:@selector(response)] URL];
+    return aifSafeURL(u);
+}
+
+%group StoreSearch
+
+%hook NSMutableURLRequest
+- (void)setValue:(NSString *)value forHTTPHeaderField:(NSString *)field {
+    if (![field isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSString class]] ||
+        [field caseInsensitiveCompare:@"X-Apple-Store-Front"] != NSOrderedSame) {
+        %orig;
+        return;
+    }
+    NSURL *u = [(NSURLRequest *)self URL];
+    BOOL search = aifIsSearchURL(u);
+    NSString *sf = value;
+    NSInteger was = aifFrontPlatform(sf), sim = [g_prefsBool(@"storeSearchPlatform", @0) integerValue];
+    // debug: pretend the platform for every store request (bag, pages), not only the search
+    BOOL simAll = [g_prefsBool(@"storeSearchPretendAll", @NO) boolValue];
+    if (sim > 0 && was > 0 && (search || simAll)) sf = aifFrontWithPlatform(sf, sim);
+    if (!search) {
+        if (sf != value) AIFLog(@"store front: %@ platform %ld (pretend %ld)", aifSafeURL(u), (long)was, (long)sim);
+        %orig(sf, field);
+        return;
+    }
+    NSInteger p = aifFrontPlatform(sf);
+    BOOL need = aifSearchNeedsFix(u) && aifSearchFixOn();
+    BOOL fix = need && p == 15;
+    if (fix) sf = aifFrontWithPlatform(sf, 16);
+    // the ipad's own search field (type + search, no hint) asks itunes.apple.com, which answers every
+    // search with 503 today (any platform). only search.itunes.apple.com still serves it: same path + query.
+    NSString *moved = @"";
+    if (need && [u.host.lowercaseString isEqualToString:@"itunes.apple.com"]) {
+        NSString *abs = u.absoluteString;
+        NSRange r = [abs rangeOfString:@"//itunes.apple.com" options:NSCaseInsensitiveSearch];
+        NSURL *nu = r.location == NSNotFound ? nil :
+            [NSURL URLWithString:[abs stringByReplacingCharactersInRange:r withString:@"//search.itunes.apple.com"]];
+        if (nu) { [(NSMutableURLRequest *)self setURL:nu]; moved = @", host -> search.itunes.apple.com"; }
+    }
+    AIFLog(@"store search: request %@, platform %ld%@%@%@", aifSafeURL(u), (long)was,
+        sim > 0 ? [NSString stringWithFormat:@" (pretend %ld)", (long)sim] : @"", fix ? @" -> 16 (ipad search fix)" : @"", moved);
+    %orig(sf, field);
+}
+%end
+
+%hook ISURLOperation
+- (void)_handleReceivedResponse:(id)r {
+    NSURL *u = [r respondsToSelector:@selector(URL)] ? [r URL] : nil;
+    if (aifIsSearchURL(u)) {
+        objc_setAssociatedObject(self, &kAIFSearchOp, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, &kAIFSearchBytes, @0, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        BOOL http = [r respondsToSelector:@selector(statusCode)];
+        NSDictionary *hd = http ? [r allHeaderFields] : nil;
+        NSString *sfOut = nil;
+        for (NSString *k in hd) if ([k caseInsensitiveCompare:@"X-Set-Apple-Store-Front"] == NSOrderedSame) sfOut = hd[k];
+        AIFLog(@"store search: response %@ status %ld, type %@, length %lld%@", aifSafeURL(u),
+            http ? (long)[(NSHTTPURLResponse *)r statusCode] : -1L, [r MIMEType], [r expectedContentLength],
+            sfOut ? [NSString stringWithFormat:@", sets store front platform %ld", (long)aifFrontPlatform(sfOut)] : @"");
+    }
+    %orig;
+}
+- (void)_handleReceivedData:(id)d {
+    NSNumber *n = objc_getAssociatedObject(self, &kAIFSearchBytes);
+    if (n && [d respondsToSelector:@selector(length)])
+        objc_setAssociatedObject(self, &kAIFSearchBytes, @([n unsignedLongLongValue] + [d length]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    %orig;
+}
+- (void)_handleFinishedLoading {
+    if (objc_getAssociatedObject(self, &kAIFSearchOp))
+        AIFLog(@"store search: finished %@, %@ bytes", aifOpURL(self), objc_getAssociatedObject(self, &kAIFSearchBytes));
+    %orig;
+}
+- (id)connection:(id)c willSendRequest:(NSURLRequest *)req redirectResponse:(NSURLResponse *)rr {
+    if (rr && (aifIsSearchURL(rr.URL) || aifIsSearchURL(req.URL)))
+        AIFLog(@"store search: redirect %ld %@ -> %@",
+            [rr respondsToSelector:@selector(statusCode)] ? (long)[(NSHTTPURLResponse *)rr statusCode] : -1L,
+            aifSafeURL(rr.URL), aifSafeURL(req.URL));
+    return %orig;
+}
+- (void)connection:(id)c didFailWithError:(NSError *)e {
+    id me = self;
+    NSURL *u = [me respondsToSelector:@selector(_activeURL)] ? [me performSelector:@selector(_activeURL)] : nil;
+    if (objc_getAssociatedObject(self, &kAIFSearchOp) || aifIsSearchURL(u))
+        AIFLog(@"store search: failed %@, %@ %ld", aifOpURL(self), e.domain, (long)e.code);
+    %orig;
+}
+%end
+
+%end
+
+// the store apps load the search page in their web view (SUWebViewManager is its resource delegate),
+// not through ISURLOperation: log answer, redirects and errors there too
+static NSMutableDictionary *g_searchRes;
+
+static NSValue *aifResKey(id res) {
+    return [NSValue valueWithPointer:(__bridge const void *)res];
+}
+
+%group StoreSearchWeb
+
+%hook SUWebViewManager
+- (id)webThreadWebView:(id)wv resource:(id)res willSendRequest:(NSURLRequest *)req redirectResponse:(NSURLResponse *)rr fromDataSource:(id)ds {
+    if (rr && (aifIsSearchURL(rr.URL) || aifIsSearchURL(req.URL)))
+        AIFLog(@"store search: web redirect %ld %@ -> %@",
+            [rr respondsToSelector:@selector(statusCode)] ? (long)[(NSHTTPURLResponse *)rr statusCode] : -1L,
+            aifSafeURL(rr.URL), aifSafeURL(req.URL));
+    return %orig;
+}
+- (void)webView:(id)wv resource:(id)res didReceiveResponse:(NSURLResponse *)r fromDataSource:(id)ds {
+    if (aifIsSearchURL(r.URL)) {
+        BOOL http = [r respondsToSelector:@selector(statusCode)];
+        NSDictionary *hd = http ? [(NSHTTPURLResponse *)r allHeaderFields] : nil;
+        NSString *sfOut = nil;
+        for (NSString *k in hd) if ([k caseInsensitiveCompare:@"X-Set-Apple-Store-Front"] == NSOrderedSame) sfOut = hd[k];
+        NSString *safe = aifSafeURL(r.URL);
+        AIFLog(@"store search: web response %@ status %ld, type %@, length %lld%@", safe,
+            http ? (long)[(NSHTTPURLResponse *)r statusCode] : -1L, r.MIMEType, r.expectedContentLength,
+            sfOut ? [NSString stringWithFormat:@", sets store front platform %ld", (long)aifFrontPlatform(sfOut)] : @"");
+        @synchronized ([NSProcessInfo class]) {
+            if (!g_searchRes) g_searchRes = [NSMutableDictionary dictionary];
+            if (res) g_searchRes[aifResKey(res)] = safe;
+        }
+    }
+    %orig;
+}
+- (void)uiWebView:(id)wv resource:(id)res didFinishLoadingFromDataSource:(id)ds {
+    NSString *safe = nil;
+    @synchronized ([NSProcessInfo class]) {
+        if (res) { safe = g_searchRes[aifResKey(res)]; [g_searchRes removeObjectForKey:aifResKey(res)]; }
+    }
+    if (safe) AIFLog(@"store search: web finished %@", safe);
+    %orig;
+}
+- (void)uiWebView:(id)wv resource:(id)res didFailLoadingWithError:(NSError *)e fromDataSource:(id)ds {
+    NSString *safe = nil;
+    @synchronized ([NSProcessInfo class]) {
+        if (res) { safe = g_searchRes[aifResKey(res)]; [g_searchRes removeObjectForKey:aifResKey(res)]; }
+    }
+    NSURL *fu = e.userInfo[@"NSErrorFailingURLKey"];
+    if (safe || aifIsSearchURL(fu))
+        AIFLog(@"store search: web failed %@, %@ %ld", safe ?: aifSafeURL(fu), e.domain, (long)e.code);
+    %orig;
+}
+- (void)webView:(id)wv didFailLoadWithError:(NSError *)e {
+    NSURL *fu = e.userInfo[@"NSErrorFailingURLKey"];
+    AIFLog(@"store page: load failed %@, %@ %ld", fu ? aifSafeURL(fu) : @"(no url)", e.domain, (long)e.code);
+    %orig;
 }
 %end
 
@@ -1307,6 +1561,21 @@ static void initStoreBag(void) {
         %init(StoreBag);
         AIFLog(@"hooked store bag (fix on %d)", aifBagFixOn());
     }
+    static BOOL ss;
+    if (!ss && objc_getClass("ISURLOperation") && objc_getClass("NSMutableURLRequest")) {
+        NSString *proc = [NSProcessInfo processInfo].processName;
+        if ([proc isEqualToString:@"AppStore"] || [proc isEqualToString:@"MobileStore"] || [proc isEqualToString:@"itunesstored"]) {
+            ss = YES;
+            %init(StoreSearch);
+            AIFLog(@"hooked store search (ipad fix on %d)", aifSearchFixOn());
+        }
+    }
+    static BOOL sw;
+    if (ss && !sw && objc_getClass("SUWebViewManager")) {
+        sw = YES;
+        %init(StoreSearchWeb);
+        AIFLog(@"hooked store search web view");
+    }
 }
 
 // IMDAppleServices and friends get loaded late, so hook when the class shows up
@@ -1419,6 +1688,19 @@ static void prefsChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
             // even be able to read them (sandbox)
             if ([proc isEqualToString:@"gamed"]) _dyld_register_func_for_add_image(addImageBagOnly);
             AIFLog(@"loaded in %@, disabled", proc);
+            return;
+        }
+        NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+        if ([bid isEqualToString:@"com.apple.mobileme.fmip1"] || [bid isEqualToString:@"com.apple.mobileme.fmf1"]) {
+            // Find My iPhone / Friends app: only the version spoof + pet sign-in, nothing else
+            AIFInstallFindMy(NO, [bid hasSuffix:@"fmf1"]);
+            AIFLog(@"loaded in %@ (find my)", proc);
+            return;
+        }
+        if ([proc isEqualToString:@"aosnotifyd"]) {
+            AIFInstallFindMy(YES, NO);
+            if (objc_getClass("AOSFindBaseAccount") && [g_prefsBool(@"findMyRegFix", @YES) boolValue]) { %init(FMIPReg); AIFLog(@"hooked find my device account"); }
+            AIFLog(@"loaded in %@ (find my device)", proc);
             return;
         }
         if ([proc isEqualToString:@"AppStore"] || [proc isEqualToString:@"MobileStore"]) {

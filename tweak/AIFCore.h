@@ -5,7 +5,7 @@
 #define AIF_DOMAIN "com.aronsz26.appleidfix"
 // public per-device anisette service (the only one; debug builds can override it with the anisetteURL pref)
 // sent to our service. it refuses versions below its AIF_MIN_CLIENT (426), raise this with every release
-#define AIF_CLIENT 9
+#define AIF_CLIENT 10
 #define AIF_DEFAULT_ANISETTE @"https://anisette.classicproject.app/"
 
 #ifdef __cplusplus
