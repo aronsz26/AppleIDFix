@@ -3,6 +3,8 @@ TARGET := iphone:clang:9.3:6.0
 ARCHS = armv7
 SYSROOT = $(HOME)/builds/sdk/iPhoneOS9.3-armv7.sdk
 INSTALL_TARGET_PROCESSES = Preferences
+# gzip, not lzma: dpkg on ios runs an external lzma binary for .lzma, some devices lack it (xpb4me, 17.12.2026)
+THEOS_PLATFORM_DEB_COMPRESSION_TYPE = gzip
 
 include $(THEOS)/makefiles/common.mk
 
