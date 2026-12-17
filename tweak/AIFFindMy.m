@@ -391,6 +391,15 @@ void AIFInstallFindMy(BOOL daemon, BOOL friends) {
     Class base = NSClassFromString(@"NSURLProtocol");
     if (done || !base || !NSClassFromString(@"NSURLConnection")) return;
     done = YES;
+    // the apps keep core data in ~/Documents. outside the app store (/Applications) that's /var/mobile/Documents,
+    // missing on some devices -> crash at launch. postinst makes it too, this covers apps installed later
+    if (!daemon) {
+        NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:docs]) {
+            BOOL ok = [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:NULL];
+            AIFLog(@"find my: no Documents folder, created %d", ok);
+        }
+    }
     Class c = objc_allocateClassPair(base, "AIFFindMyProtocol", 0);
     if (!c) return;
     Class meta = object_getClass(c);
