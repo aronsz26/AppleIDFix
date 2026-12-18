@@ -5,6 +5,8 @@
 #include <sys/wait.h>
 #include <sys/sysctl.h>
 #include <dlfcn.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
 #include <zlib.h>
 
 extern char ***_NSGetEnviron(void);  // crt_externs.h is not in the ios sdk
@@ -166,6 +168,35 @@ static id plistAt(NSString *name) {
     return [NSDictionary dictionaryWithContentsOfFile:[@"/var/mobile/Library/Preferences/" stringByAppendingString:name]];
 }
 
+// find my iphone on for an icloud account? repairing then hits apple's activation lock.
+// unreadable counts as on, so the repair stays hidden when we're not sure.
+static BOOL findMyOn(void) {
+    // the account store knows the real switch state, the plist below is the fallback
+    dlopen("/System/Library/Frameworks/Accounts.framework/Accounts", RTLD_LAZY);
+    Class storeClass = objc_getClass("ACAccountStore");
+    if (storeClass) {
+        id store = [[storeClass alloc] init];
+        id type = ((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("accountTypeWithAccountTypeIdentifier:"),
+                                                     @"com.apple.account.AppleAccount");
+        id list = type ? ((id (*)(id, SEL, id))objc_msgSend)(store, sel_registerName("accountsWithAccountType:"), type) : nil;
+        SEL en = sel_registerName("isEnabledForDataclass:");
+        for (id acc in [list isKindOfClass:[NSArray class]] ? list : @[])
+            if ([acc respondsToSelector:en] &&
+                ((BOOL (*)(id, SEL, id))objc_msgSend)(acc, en, @"com.apple.Dataclass.DeviceLocator"))
+                return YES;
+    }
+    id accs = plistAt(@"com.apple.accountsettings.plist")[@"Accounts"];
+    if (![accs isKindOfClass:[NSArray class]]) return [[NSFileManager defaultManager]
+        fileExistsAtPath:@"/var/mobile/Library/Preferences/com.apple.accountsettings.plist"];
+    for (id a in accs) {
+        if (![a isKindOfClass:[NSDictionary class]] || ![a[@"Short Type String"] isEqual:@"iCloud"]) continue;
+        id dc = a[@"Enabled Dataclasses"];
+        if ([dc isKindOfClass:[NSDictionary class]]) dc = [dc allKeys];
+        if (![dc isKindOfClass:[NSArray class]] || [dc containsObject:@"com.apple.Dataclass.DeviceLocator"]) return YES;
+    }
+    return NO;
+}
+
 static NSString *simState(void) {
     void *ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
     CFStringRef (*f)(void) = ct ? (CFStringRef(*)(void))dlsym(ct, "CTSIMSupportGetSIMStatus") : NULL;
@@ -270,7 +301,7 @@ static NSData *gzipData(NSData *in) {
             NSString *i = [sp identifier];
             if ([i isEqualToString:@"pushGroup"])
                 [sp setProperty:[self pushFooter] forKey:@"footerText"];
-            else if ([i isEqualToString:@"pushRepair"] && ![_push isEqualToString:@"broken"])
+            else if ([i isEqualToString:@"pushRepair"] && (![_push isEqualToString:@"broken"] || findMyOn()))
                 [m removeObject:sp];
             else if ([i isEqualToString:@"pushReconnect"] && ![_push isEqualToString:@"ok"])
                 [m removeObject:sp];
@@ -292,6 +323,10 @@ static NSData *gzipData(NSData *in) {
     if ([_push isEqualToString:@"ok"])
         return @"iMessage needs Apple Push. On this iPhone it is ready. Messages don't arrive after signing in? "
                @"Tap Reconnect iMessage.";
+    if ([_push isEqualToString:@"broken"] && findMyOn())
+        return @"iMessage needs Apple Push, and it can't work on this iPhone: the activation files don't match "
+               @"(this happens after restoring with old activation files). To repair it, first turn off Find My "
+               @"iPhone in Settings > iCloud, otherwise Apple's activation lock blocks the iPhone.";
     if ([_push isEqualToString:@"broken"])
         return @"iMessage needs Apple Push, and it can't work on this iPhone: the activation files don't match "
                @"(this happens after restoring with old activation files). Repair activates the iPhone again.";
@@ -457,7 +492,8 @@ static NSData *gzipData(NSData *in) {
                 @"3. iOS activates it again over the internet within a few seconds. The home screen restarts, "
                 @"just unlock the iPhone again.\n\n"
                 @"If Apple doesn't activate it (no internet, a carrier-locked iPhone without its SIM, or an iPhone "
-                @"locked to an Apple ID), the activation screen stays until Apple activates it or the saved files are put back."
+                @"locked to an Apple ID), the activation screen stays until Apple activates it or the saved files are put back.\n\n"
+                @"Bought this iPhone used? If it might still be in the previous owner's Find My, don't continue."
              ok:@"Continue"
             tag:kAskRepair];
 }
@@ -466,6 +502,15 @@ static NSData *gzipData(NSData *in) {
     if (i == a.cancelButtonIndex) return;
     if (a.tag == kAskReport) {
         [self sendReportWithNote:[a textFieldAtIndex:0].text];
+        return;
+    }
+    if ((a.tag == kAskRepair || a.tag == kAskDeactivate) && findMyOn()) {
+        [self ask:@"Turn off Find My iPhone first"
+            message:@"With Find My iPhone on, Apple's activation lock would block this iPhone after repairing. "
+                    @"Turn it off in Settings > iCloud, then try again. Nothing was changed."
+                 ok:nil
+                tag:0];
+        [self reloadSpecifiers];
         return;
     }
     if (a.tag == kAskRepair) {
