@@ -324,6 +324,40 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
 
 %end
 
+// --- credential renewal (accountsd) ---
+// imcore leaves empty apple id accounts behind (no username) from older sign-in tries. after a reboot or now and
+// then clients ask accountsd to renew them, the plugin posts loginDelegates without apple id and password, apple
+// answers status 1 and the renewal counts as rejected, which signs people out of imessage. an account without a
+// username can't be renewed anyway (ios then even shows an "Apple ID Password (null)" alert), so don't ask
+// apple and report it as failed (try later), not as rejected.
+%group Renew
+// the manager is there from the start, the apple id plugin bundle only gets loaded on the first renewal
+%hook ACDAuthenticationPluginManager
+- (void)renewCredentialsForAccount:(id)acc accountStore:(id)store handler:(void (^)(int, NSError *))h {
+    NSString *type = nil; BOOL user = NO;
+    @try {
+        type = [[acc valueForKey:@"accountType"] valueForKey:@"identifier"];
+        user = [[acc valueForKey:@"username"] length] > 0;
+    } @catch (id e) {}
+    if (!user && [type hasPrefix:@"com.apple.account.Apple"] && active(@"icloud")) {
+        AIFLog(@"renew: %@ without apple id, not asking apple", type);
+        // ACAccountCredentialRenewResultFailed. not from inside this call, accountsd waits on it (deadlock)
+        if (h) {
+            void (^hc)(int, NSError *) = [h copy];
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{ hc(2, [NSError errorWithDomain:@"com.aronsz26.appleidfix" code:1 userInfo:nil]); });
+        }
+        return;
+    }
+    AIFLog(@"renew: %@", type);
+    void (^wrapped)(int, NSError *) = h ? ^(int r, NSError *e) {
+        AIFLog(@"renew: %@ -> %d %@ %ld", type, r, e.domain, (long)e.code);
+        h(r, e);
+    } : nil;
+    %orig(acc, store, wrapped);
+}
+%end
+%end
+
 // --- iMessage / FaceTime registration (imagent) ---
 %group IDS
 
@@ -1590,6 +1624,8 @@ static void tryInit(void) {
     if (!gk && objc_getClass("GKClientProxy")) { gk = YES; %init(GK); AIFLog(@"hooked gamed"); }
     static BOOL ms;
     if (!ms && objc_getClass("CKSettingsMessagesController")) { ms = YES; %init(MsgSettings); AIFLog(@"hooked messages settings"); }
+    static BOOL rn;
+    if (!rn && objc_getClass("ACDAuthenticationPluginManager")) { rn = YES; %init(Renew); AIFLog(@"hooked renew"); }
     static BOOL ft;
     if (!ft && objc_getClass("CNFRegSettingsController")) { ft = YES; %init(FTSettings); AIFLog(@"hooked facetime settings"); }
     initBag();
