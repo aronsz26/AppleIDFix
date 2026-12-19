@@ -325,11 +325,13 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
 %end
 
 // --- credential renewal (accountsd) ---
-// imcore leaves empty apple id accounts behind (no username) from older sign-in tries. after a reboot or now and
-// then clients ask accountsd to renew them, the plugin posts loginDelegates without apple id and password, apple
-// answers status 1 and the renewal counts as rejected, which signs people out of imessage. an account without a
-// username can't be renewed anyway (ios then even shows an "Apple ID Password (null)" alert), so don't ask
-// apple and report it as failed (try later), not as rejected.
+// clients (imagent after a reboot, or now and then) ask accountsd to renew an apple id account. apple id accounts
+// on ios 6 keep no password, so AppleIDAuthentication.bundle posts loginDelegates with nothing in it, apple answers
+// status 1 and the plugin asks with the "Apple ID Password" alert. typing the password there signs in again, but a
+// cancel counts as rejected and signs people out of imessage. imcore also leaves empty accounts behind (no username)
+// from older sign-in tries, for those the alert even says "(null)".
+// - no username: can't be renewed at all, don't ask apple, report failed (try later)
+// - otherwise: let the plugin ask, but a rejected renewal becomes failed, so a cancel doesn't sign out
 %group Renew
 // the manager is there from the start, the apple id plugin bundle only gets loaded on the first renewal
 %hook ACDAuthenticationPluginManager
@@ -339,7 +341,8 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
         type = [[acc valueForKey:@"accountType"] valueForKey:@"identifier"];
         user = [[acc valueForKey:@"username"] length] > 0;
     } @catch (id e) {}
-    if (!user && [type hasPrefix:@"com.apple.account.Apple"] && active(@"icloud")) {
+    BOOL apple = [type hasPrefix:@"com.apple.account.Apple"] && active(@"icloud");
+    if (apple && !user) {
         AIFLog(@"renew: %@ without apple id, not asking apple", type);
         // ACAccountCredentialRenewResultFailed. not from inside this call, accountsd waits on it (deadlock)
         if (h) {
@@ -350,8 +353,10 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
     }
     AIFLog(@"renew: %@", type);
     void (^wrapped)(int, NSError *) = h ? ^(int r, NSError *e) {
-        AIFLog(@"renew: %@ -> %d %@ %ld", type, r, e.domain, (long)e.code);
-        h(r, e);
+        // 1 = rejected (cancel in the password alert, or apple said no) -> 2 = failed, keeps the account signed in
+        int out = apple && r == 1 ? 2 : r;
+        AIFLog(@"renew: %@ -> %d%@ %@ %ld", type, r, out != r ? @" (as failed)" : @"", e.domain, (long)e.code);
+        h(out, e);
     } : nil;
     %orig(acc, store, wrapped);
 }
@@ -377,6 +382,58 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
             %orig(reg, pet);
         });
     });
+}
+%end
+
+// registration results for the report: numbers, error codes and key names only (the info dicts can hold tokens)
+static NSString *aifNumbersOnly(id info) {
+    if (![info isKindOfClass:[NSDictionary class]]) return info ? NSStringFromClass([info class]) : @"-";
+    NSMutableArray *a = [NSMutableArray array];
+    for (id k in info) {
+        id v = info[k];
+        [a addObject:[v isKindOfClass:[NSNumber class]] ? [NSString stringWithFormat:@"%@=%@", k, v] : [k description]];
+    }
+    return [a componentsJoinedByString:@","];
+}
+
+%hook IMDAppleRegistration
+- (void)setRegistrationStatus:(int)st {
+    AIFLog(@"ids: registration status %d", st);
+    %orig;
+}
+%end
+
+%hook IMDAppleRegistrationController
+- (void)center:(id)c failedRegistration:(id)r error:(int)e info:(id)i {
+    AIFLog(@"ids: registration failed, error %d, info %@", e, aifNumbersOnly(i));
+    %orig;
+}
+- (void)center:(id)c succeededRegistration:(id)r {
+    AIFLog(@"ids: registration ok");
+    %orig;
+}
+- (void)center:(id)c failedAuthentication:(id)r error:(int)e info:(id)i {
+    AIFLog(@"ids: authentication failed, error %d, info %@", e, aifNumbersOnly(i));
+    %orig;
+}
+- (void)center:(id)c succeededAuthentication:(id)r {
+    AIFLog(@"ids: authentication ok");
+    %orig;
+}
+- (void)center:(id)c failedProvisioning:(id)r error:(int)e info:(id)i {
+    AIFLog(@"ids: provisioning failed, error %d, info %@", e, aifNumbersOnly(i));
+    %orig;
+}
+- (void)center:(id)c failedIdentification:(id)r error:(int)e {
+    AIFLog(@"ids: identification failed, error %d", e);
+    %orig;
+}
+%end
+
+%hook FTRegistrationMessage
+- (void)handleResponseDictionary:(id)d {
+    AIFLog(@"ids: %s answer %@", object_getClassName(self), aifNumbersOnly(d));
+    %orig;
 }
 %end
 
