@@ -141,10 +141,12 @@ static CFStringRef cfs(const char *s, size_t n) {
 
 // split raw response into status/headers/body, handles content-length and chunked
 static int parse_resp(buf_t *b, gsa_http_resp *out) {
-    char *s = (char *)b->p, *he = strstr(s, "\r\n\r\n"), *line, *nl;
+    char *s = (char *)b->p, *he, *line, *nl;
     CFMutableDictionaryRef hd;
     int chunked = 0;
     long clen = -1;
+    if (!s) return -1;
+    he = strstr(s, "\r\n\r\n");
     if (!he || strncmp(s, "HTTP/1.", 7)) return -1;
     out->status = atoi(s + 9);
     hd = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -272,7 +274,8 @@ int gsa_http_send(void *ctx, const gsa_http_req *req, gsa_http_resp *resp) {
 
     while ((n = c_read(&c, tmp, sizeof tmp)) > 0)
         if (bput(&rs, tmp, n)) goto out;
-    if (n < 0 && rs.n == 0) { r = -16; goto out; }
+    // server closed without sending anything: nothing to parse (rs.p is still NULL)
+    if (rs.n == 0) { r = -16; goto out; }
     r = parse_resp(&rs, resp) ? -17 : 0;
 out:
     if (u.tls) mbedtls_ssl_close_notify(&c.ssl);

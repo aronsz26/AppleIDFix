@@ -1,3 +1,8 @@
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <sys/wait.h>
 // Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
 // Source available, see LICENSE: read only, no copying or changing without permission.
 // unit tests, no network. run: make test
@@ -222,6 +227,25 @@ static void t_misc(void) {
     gsa_http_req rq = {"GET", "https://gsa.apple.com/", NULL, NULL};
     gsa_http_resp rs;
     OK(gsa_http_send(NULL, &rq, &rs) == -11, "apple host blocked without allow");
+
+    // anisette server that closes without answering used to crash in parse_resp (strstr on NULL)
+    {
+        int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+        struct sockaddr_in sa = {0};
+        socklen_t sl = sizeof sa;
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(ls, (struct sockaddr *)&sa, sizeof sa); listen(ls, 1);
+        getsockname(ls, (struct sockaddr *)&sa, &sl);
+        if (fork() == 0) { int c = accept(ls, NULL, NULL); char b[512]; read(c, b, sizeof b); close(c); _exit(0); }
+        close(ls);
+        char u[64];
+        snprintf(u, sizeof u, "http://127.0.0.1:%d/", ntohs(sa.sin_port));
+        gsa_http_req eq = {"GET", u, NULL, NULL};
+        gsa_http_resp er = {0};
+        OK(gsa_http_send(NULL, &eq, &er) == -16, "empty answer is an error, no crash");
+        wait(NULL);
+    }
 
     // response parsing: Response.Status.ec
     const char *pl = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Response</key><dict>"

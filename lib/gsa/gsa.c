@@ -285,8 +285,13 @@ static int gs_post(gsa_session *s, const char *step, CFDictionaryRef an, CFDicti
     CFRelease(h); CFRelease(body);
     if (r) return r;
     *resp = gsa_parse_response(rs.body, &s->ec, s->em, sizeof s->em);
+    if (!*resp) {
+        // not a plist (rate limit page, 5xx, empty): keep the http status so the log says what came back
+        snprintf(s->em, sizeof s->em, "http %d, %ld bytes", rs.status, rs.body ? (long)CFDataGetLength(rs.body) : 0L);
+        gsa_http_resp_free(&rs);
+        return GSA_ERR_PROTO;
+    }
     gsa_http_resp_free(&rs);
-    if (!*resp) return GSA_ERR_PROTO;
     if (s->ec != 0) { CFRelease(*resp); *resp = NULL; return GSA_ERR_SERVER; }
     return GSA_OK;
 }

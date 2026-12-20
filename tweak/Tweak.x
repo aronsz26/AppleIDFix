@@ -11,6 +11,7 @@
 #import "RootG2.h"
 #import "AIFCore.h"
 void AIFInstallFindMy(BOOL daemon, BOOL friends);
+void AIFFindMySetAccount(id acc);
 
 @interface AARequest : NSObject
 - (id)urlRequest;
@@ -102,6 +103,27 @@ static void deadEnd(NSMutableURLRequest *m, NSString *why) {
     [m setValue:nil forHTTPHeaderField:@"Authorization"];
 }
 
+// right after Preferences starts the url config can still be missing, then these requests go to the bare
+// host ("/") and apple answers 404, which ios shows as a failed sign-in. the paths never change, so fill them in.
+static void aifFillEmptyURL(id req, NSMutableURLRequest *m) {
+    if (m.URL.path.length > 1) return;
+    static NSDictionary *paths;
+    if (!paths) paths = @{
+        @"AARegisterRequest": @"/setup/login_or_create_account",
+        @"AASetupAssistantDelegateTokenFetchRequest": @"/setup/iosbuddy/loginDelegates",
+        @"AASetupAssistantAuthenticateRequest": @"/setup/iosbuddy/authenticate",
+        @"AAUpdateProvisioningRequest": @"/setup/get_account_settings",
+    };
+    NSString *path = paths[NSStringFromClass([req class])];
+    if (!path || ![g_prefsBool(@"fillEmptyURLs", @YES) boolValue]) return;
+    NSString *host = (m.URL.host.length && appleHost(m.URL)) ? m.URL.host : @"setup.icloud.com";
+    NSString *q = m.URL.query.length ? [@"?" stringByAppendingString:m.URL.query] : @"";
+    NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://%@%@%@", host, path, q]];
+    if (!u) return;
+    m.URL = u;
+    AIFLog(@"   empty url, using %@", path);
+}
+
 // --- iCloud / Apple ID (Preferences, Setup, accountsd) ---
 %group AA
 
@@ -111,6 +133,7 @@ static void deadEnd(NSMutableURLRequest *m, NSString *why) {
     if (![r isKindOfClass:MReq()]) return r;
     NSMutableURLRequest *m = r;
     AIFLog(@"AA %@ -> %@", NSStringFromClass([self class]), m.URL.path);
+    aifFillEmptyURL(self, m);
     BOOL isLoginOrCreate = [m.URL.path rangeOfString:@"login_or_create_account"].location != NSNotFound;
     // experiment: skip anisette on login_or_create_account (pref), it may 500 on the extra headers
     // login_or_create_account 500s when it carries the GSA anisette headers; it only needs the
@@ -433,6 +456,14 @@ static NSString *aifNumbersOnly(id info) {
 %hook FTRegistrationMessage
 - (void)handleResponseDictionary:(id)d {
     AIFLog(@"ids: %s answer %@", object_getClassName(self), aifNumbersOnly(d));
+    // apple's own text for a refused registration (5090 and friends), mail addresses cut out
+    id msg = [d isKindOfClass:[NSDictionary class]] ? d[@"message"] : nil;
+    if ([msg isKindOfClass:[NSString class]] && [msg length]) {
+        NSString *t = [[NSRegularExpression regularExpressionWithPattern:@"[^\\s@]+@[^\\s@]+" options:0 error:NULL]
+            stringByReplacingMatchesInString:msg options:0 range:NSMakeRange(0, [msg length]) withTemplate:@"<mail>"];
+        if (t.length > 200) t = [t substringToIndex:200];
+        AIFLog(@"ids: apple says \"%@\"", t);
+    }
     %orig;
 }
 %end
@@ -647,9 +678,17 @@ static BOOL aifEndsWithCode(NSString *pw) {
     }
     id sr = [self signInResponse];
     NSString *pw = [sr respondsToSelector:@selector(password)] ? [sr password] : nil;
-    if (!pw.length || aifEndsWithCode(pw)) {
-        AIFLog(@"store 2fa: not asking (password %@)", pw.length ? @"already ends with 6 digits" : @"missing");
+    if (!pw.length) {
+        AIFLog(@"store 2fa: not asking (password missing)");
         return ok;
+    }
+    // "appended": the user typed password + code, apple still wants one, so that code was old -> swap it.
+    // "ask": a password that simply ends with 6 numbers is still just the password (it used to block the prompt)
+    NSString *typed = pw;
+    BOOL appended = [[g_prefsBool(@"codeMode", @"ask") description] isEqualToString:@"appended"];
+    if (appended && aifEndsWithCode(pw)) {
+        AIFLog(@"store 2fa: code after the password was not accepted, asking for a new one");
+        pw = [pw substringToIndex:pw.length - 6];
     }
     AIFLog(@"store 2fa: apple wants a code, asking");
     NSString *code = AIFAskUser(@"Apple ID Verification",
@@ -666,7 +705,7 @@ static BOOL aifEndsWithCode(NSString *pw) {
     ok = %orig;
     e = error ? *error : nil;
     AIFLog(@"store 2fa: second send -> %d, error %@ %ld", ok, e.domain, (long)e.code);
-    if (!ok) [sr setPassword:pw];
+    if (!ok) [sr setPassword:typed];
     return ok;
 }
 
@@ -1010,6 +1049,7 @@ static NSString *aifCompact(id o) {
     }
     id r = %orig;
     AIFLog(@"find my device: aps environment constant %@", r);
+    AIFFindMySetAccount(self);
     return r;
 }
 %end

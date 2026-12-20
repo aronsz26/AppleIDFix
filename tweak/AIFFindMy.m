@@ -131,6 +131,50 @@ static NSString *sortedKeys(id d) {
     return [[[d allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","];
 }
 
+// aosnotifyd: register/unregister go out as "Basic dsid:fmip token". on some devices that token is old and
+// apple answers 401 forever (xpb4me, iPhone 5 on 6.0.1). after a 401 the next try takes the icloud token
+// of the same account instead. pref findMyRegToken: auto (default), fmip, icloud
+@interface NSObject (AIFFMIP)
+- (id)fmipAuthToken;
+@end
+static __weak id g_fmAcc;
+static int g_regAlt;  // 0 = as ios sends it, 1 = icloud token
+void AIFFindMySetAccount(id acc) {
+    // the find my friends account comes through the same hook, only the device account has an fmip token
+    if (acc == g_fmAcc || ![acc respondsToSelector:@selector(fmipAuthToken)]) return;
+    g_fmAcc = acc;
+    NSMutableArray *has = [NSMutableArray array];
+    for (NSString *k in @[@"dsid", @"fmipAuthToken", @"iCloudAuthToken", @"authToken"]) {
+        id v = nil;
+        @try { v = [acc valueForKey:k]; } @catch (id e) { continue; }
+        [has addObject:[NSString stringWithFormat:@"%@:%@", k, [v length] ? @"yes" : @"empty"]];
+    }
+    AIFLog(@"find my device: account %s %@", object_getClassName(acc), [has componentsJoinedByString:@" "]);
+}
+
+static NSString *accVal(NSString *k) {
+    id acc = g_fmAcc, v = nil;
+    if (!acc) return nil;
+    @try { v = [acc valueForKey:k]; } @catch (id e) { return nil; }
+    return [v isKindOfClass:[NSString class]] && [v length] ? v : nil;
+}
+
+static void daemonAuth(NSMutableURLRequest *m, NSString *what) {
+    NSString *u = nil, *p = nil;
+    if (!AIFParseBasic([m valueForHTTPHeaderField:@"Authorization"], &u, &p)) { AIFLog(@"find my: %@ without basic auth", what); return; }
+    NSString *fmip = accVal(@"fmipAuthToken"), *ic = accVal(@"iCloudAuthToken");
+    NSString *kind = [p isEqualToString:fmip] ? @"fmip" : [p isEqualToString:ic] ? @"icloud" : @"other";
+    NSString *mode = prefVal(@"findMyRegToken", @"auto");
+    BOOL alt = [mode isEqualToString:@"icloud"] || ([mode isEqualToString:@"auto"] && g_regAlt == 1);
+    if (alt && ic && ![p isEqualToString:ic]) {
+        [m setValue:AIFMakeBasic(u, ic) forHTTPHeaderField:@"Authorization"];
+        objc_setAssociatedObject(m, &kInner, @"icloud", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        AIFLog(@"find my: %@ token %@ -> icloud", what, kind);
+    } else {
+        AIFLog(@"find my: %@ token %@%@", what, kind, alt && !ic ? @" (no icloud token)" : @"");
+    }
+}
+
 static BOOL fm_canInit(id cls, SEL _cmd, NSURLRequest *r) {
     if (!isFindMy(r.URL) || !fixOn()) return NO;
     return ![NSClassFromString(@"NSURLProtocol") propertyForKey:kMark inRequest:r];
@@ -178,6 +222,13 @@ static void fm_start(id self, SEL _cmd) {
     if (nci) [m setValue:nci forHTTPHeaderField:@"X-MMe-Client-Info"];
     if (api) [m setValue:prefVal(@"findMyAPIVersion", @"3.0") forHTTPHeaderField:@"X-Apple-Find-API-Ver"];
     }
+    BOOL usedAlt = NO;
+    if (g_daemon && [what rangeOfString:@"register"].location != NSNotFound) {
+        daemonAuth(m, what);
+        usedAlt = objc_getAssociatedObject(m, &kInner) != nil;
+        objc_setAssociatedObject(m, &kInner, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    objc_setAssociatedObject(self, &kStatus, usedAlt ? @(-1) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (!logOnly() && !petAuth(m, what)) {
         id r = [[NSClassFromString(@"NSHTTPURLResponse") alloc] initWithURL:req.URL statusCode:401 HTTPVersion:@"HTTP/1.1" headerFields:@{}];
         [[self client] URLProtocol:self didReceiveResponse:r cacheStoragePolicy:NSURLCacheStorageNotAllowed];
@@ -203,7 +254,14 @@ static void fm_stop(id self, SEL _cmd) {
 
 static void fm_response(id self, SEL _cmd, id conn, NSURLResponse *r) {
     long st = [r respondsToSelector:@selector(statusCode)] ? (long)[(NSHTTPURLResponse *)r statusCode] : 0;
+    BOOL usedAlt = [objc_getAssociatedObject(self, &kStatus) intValue] == -1;
     objc_setAssociatedObject(self, &kStatus, @(st), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (g_daemon && [[[[self request] URL] path] rangeOfString:@"register"].location != NSNotFound) {
+        int was = g_regAlt;
+        if (st == 401) g_regAlt = usedAlt ? 0 : 1;  // flip for the next try
+        else if (st >= 200 && st < 300) g_regAlt = usedAlt ? 1 : 0;  // keep what worked
+        if (was != g_regAlt) AIFLog(@"find my: next register with %@ token", g_regAlt ? @"icloud" : @"ios'");
+    }
     AIFLog(@"find my: %@ -> %ld", safeWhat([[self request] URL]), st);
     // pet expired or refused: the next request does a fresh gsa login
     if (st == 401 || st == 403) @synchronized(kMark) { if (g_pet) AIFLog(@"find my: pet refused, dropping it"); g_pet = nil; }
