@@ -220,7 +220,11 @@ static NSArray *crashReports(void) {
             if (d && -[d timeIntervalSinceNow] < 14 * 86400) [found addObject:@{@"p" : path, @"d" : d}];
         }
     }
-    [found sortUsingComparator:^NSComparisonResult(id a, id b) { return [b[@"d"] compare:a[@"d"]]; }];
+    // real crashes first, sandbox notes only fill up what's left. newest first in both
+    [found sortUsingComparator:^NSComparisonResult(id a, id b) {
+        BOOL sa = [[a[@"p"] lastPathComponent] hasPrefix:@"Sandbox-"], sb = [[b[@"p"] lastPathComponent] hasPrefix:@"Sandbox-"];
+        return sa != sb ? (sa ? NSOrderedDescending : NSOrderedAscending) : [b[@"d"] compare:a[@"d"]];
+    }];
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *c in found) {
         if (out.count >= 8) break;

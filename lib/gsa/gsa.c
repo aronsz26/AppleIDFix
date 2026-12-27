@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "gsa_crypto.h"
 #include "gsa_json.h"
@@ -31,7 +32,11 @@ struct gsa_session {
     char au[64];
     long ec;
     char em[256];
+    char cookie[600];  // "aa" from /auth, the sms calls want it back
 };
+
+static unsigned g_retry = 2;
+void gsa_set_retry_delay(unsigned s) { g_retry = s; }
 
 static CFStringRef S(const char *s) { return CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8); }
 
@@ -282,6 +287,12 @@ static int gs_post(gsa_session *s, const char *step, CFDictionaryRef an, CFDicti
     CFMutableDictionaryRef h = gs_headers(s, an);
     rq.method = "POST"; rq.url = url; rq.headers = h; rq.body = body;
     r = send(s, step, &rq, &rs);
+    // busy: apple didn't look at the request, the same one goes through a moment later
+    for (unsigned i = 0, d = g_retry; !r && i < 2 && (rs.status == 502 || rs.status == 503 || rs.status == 504); i++, d *= 2) {
+        gsa_http_resp_free(&rs);
+        sleep(d);
+        r = send(s, step, &rq, &rs);
+    }
     CFRelease(h); CFRelease(body);
     if (r) return r;
     *resp = gsa_parse_response(rs.body, &s->ec, s->em, sizeof s->em);
@@ -423,6 +434,7 @@ static int tfa_request(gsa_session *s, const char *step, const char *method, con
     CFMutableDictionaryRef h = tfa_headers(s, an, sms);
     CFRelease(an);
     if (code) dset_s(h, "security-code", code);
+    if (sms && s->cookie[0]) dset_s(h, "Cookie", s->cookie);
     snprintf(url, sizeof url, "%s%s", s->base, path);
     rq.method = method; rq.url = url; rq.headers = h; rq.body = body;
     r = send(s, step, &rq, rs);
@@ -430,13 +442,31 @@ static int tfa_request(gsa_session *s, const char *step, const char *method, con
     return r;
 }
 
+// http status + apple's own text for the log and the alert
+static int http_result(gsa_session *s, gsa_http_resp *rs) {
+    int ok = rs->status >= 200 && rs->status < 300;
+    if (!ok) {
+        char msg[160] = "";
+        CFTypeRef j = rs->body ? gsa_json_parse((const char *)CFDataGetBytePtr(rs->body), CFDataGetLength(rs->body)) : NULL;
+        if (j && CFGetTypeID(j) == CFDictionaryGetTypeID()) {
+            CFTypeRef e = dget(j, "serviceErrors");
+            if (!e) e = dget(j, "service_errors");
+            if (e && CFGetTypeID(e) == CFArrayGetTypeID() && CFArrayGetCount(e) > 0) {
+                CFTypeRef f = CFArrayGetValueAtIndex(e, 0);
+                if (CFGetTypeID(f) == CFDictionaryGetTypeID()) cstr(dget(f, "message"), msg, sizeof msg);
+            }
+        }
+        if (j) CFRelease(j);
+        snprintf(s->em, sizeof s->em, "http %d, %ld bytes%s%s", rs->status, rs->body ? (long)CFDataGetLength(rs->body) : 0L, msg[0] ? ": " : "", msg);
+    }
+    gsa_http_resp_free(rs);
+    return ok ? GSA_OK : GSA_ERR_HTTP;
+}
+
 int gsa_2fa_request_push(gsa_session *s) {
     gsa_http_resp rs;
     int r = tfa_request(s, "2fa-push", "GET", "/auth/verify/trusteddevice", 0, NULL, NULL, &rs);
-    if (r) return r;
-    r = (rs.status >= 200 && rs.status < 300) ? GSA_OK : GSA_ERR_HTTP;
-    gsa_http_resp_free(&rs);
-    return r;
+    return r ? r : http_result(s, &rs);
 }
 
 int gsa_2fa_submit_code(gsa_session *s, const char *code) {
@@ -485,21 +515,88 @@ int gsa_sms_request(gsa_session *s, int phone_id) {
     CFDataRef b = sms_body(phone_id, NULL);
     int r = tfa_request(s, "sms-send", "PUT", "/auth/verify/phone/", 1, NULL, b, &rs);
     CFRelease(b);
+    return r ? r : http_result(s, &rs);
+}
+
+static int phone_id_of(CFTypeRef d) {
+    CFTypeRef v = d && CFGetTypeID(d) == CFDictionaryGetTypeID() ? dget(d, "id") : NULL;
+    int id = 0;
+    char b[16];
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberIntType, &id);
+    else if (cstr(v, b, sizeof b) == 0) id = atoi(b);
+    return id;
+}
+
+// the number apple wants to use, wherever it sits in the answer
+static int find_phone(CFTypeRef o, int depth) {
+    int id = 0;
+    if (!o || depth > 6) return 0;
+    if (CFGetTypeID(o) == CFArrayGetTypeID()) {
+        for (CFIndex i = 0; i < CFArrayGetCount(o) && !id; i++) id = find_phone(CFArrayGetValueAtIndex(o, i), depth + 1);
+    } else if (CFGetTypeID(o) == CFDictionaryGetTypeID()) {
+        if ((id = phone_id_of(dget(o, "trustedPhoneNumber")))) return id;
+        CFTypeRef a = dget(o, "trustedPhoneNumbers");
+        if (a && CFGetTypeID(a) == CFArrayGetTypeID() && CFArrayGetCount(a) > 0 && (id = phone_id_of(CFArrayGetValueAtIndex(a, 0)))) return id;
+        CFIndex n = CFDictionaryGetCount(o);
+        const void **v = malloc(sizeof(void *) * (n ? n : 1));
+        CFDictionaryGetKeysAndValues(o, NULL, v);
+        for (CFIndex i = 0; i < n && !id; i++) id = find_phone(v[i], depth + 1);
+        free(v);
+    }
+    return id;
+}
+
+// /auth answers with a web page, its state is json in <script class="boot_args">. some clients get plain json
+int gsa_parse_auth_page(const char *p, size_t n) {
+    char *t = malloc(n + 1), *b, *e;
+    memcpy(t, p, n); t[n] = 0;
+    b = strstr(t, "boot_args");
+    if (b && (b = strchr(b, '>')) && (e = strstr(b, "</script>"))) { b++; *e = 0; }
+    else b = t;
+    CFTypeRef j = gsa_json_parse(b, strlen(b));
+    int id = j ? find_phone(j, 0) : 0;
+    if (j) CFRelease(j);
+    free(t);
+    return id;
+}
+
+static void keep_cookie(gsa_session *s, CFDictionaryRef headers) {
+    char c[4096];
+    s->cookie[0] = 0;
+    if (cstr(dget(headers, "set-cookie"), c, sizeof c)) return;
+    for (char *p = c; (p = strstr(p, "aa=")); p += 3) {
+        if (p != c && p[-1] != ' ' && p[-1] != ',' && p[-1] != ';') continue;
+        size_t n = strcspn(p, ";, ");
+        if (n > 3 && n < sizeof s->cookie) { memcpy(s->cookie, p, n); s->cookie[n] = 0; }
+        return;
+    }
+}
+
+int gsa_sms_start(gsa_session *s, int *phone_id) {
+    gsa_http_resp rs;
+    *phone_id = 0;
+    int r = tfa_request(s, "sms-page", "GET", "/auth", 0, NULL, NULL, &rs);
     if (r) return r;
-    r = (rs.status >= 200 && rs.status < 300) ? GSA_OK : GSA_ERR_HTTP;
+    if (rs.status >= 200 && rs.status < 300) {
+        keep_cookie(s, rs.headers);
+        if (rs.body) *phone_id = gsa_parse_auth_page((const char *)CFDataGetBytePtr(rs.body), CFDataGetLength(rs.body));
+    }
     gsa_http_resp_free(&rs);
-    return r;
+    if (!*phone_id) *phone_id = 1;  // most accounts have one number
+    CFDataRef b = sms_body(*phone_id, NULL);
+    r = tfa_request(s, "sms-put", "POST", "/auth/verify/phone/put?referrer=/auth", 1, NULL, b, &rs);
+    CFRelease(b);
+    if (!r) r = http_result(s, &rs);
+    // the older call, in case the web one is refused
+    return r == GSA_ERR_HTTP ? gsa_sms_request(s, *phone_id) : r;
 }
 
 int gsa_sms_submit(gsa_session *s, int phone_id, const char *code) {
     gsa_http_resp rs;
     CFDataRef b = sms_body(phone_id, code);
-    int r = tfa_request(s, "sms-verify", "POST", "/auth/verify/phone/securitycode", 1, NULL, b, &rs);
+    int r = tfa_request(s, "sms-verify", "POST", "/auth/verify/phone/securitycode?referrer=/auth", 1, NULL, b, &rs);
     CFRelease(b);
-    if (r) return r;
-    r = rs.status == 200 ? GSA_OK : GSA_ERR_HTTP;
-    gsa_http_resp_free(&rs);
-    return r;
+    return r ? r : http_result(s, &rs);
 }
 
 CFDataRef gsa_apptoken_checksum(CFDataRef sk, CFStringRef adsid, const char *app) {

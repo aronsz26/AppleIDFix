@@ -57,6 +57,11 @@ int gsa_2fa_submit_code(gsa_session *s, const char *code);
 int gsa_sms_phones(gsa_session *s, CFArrayRef *out);
 int gsa_sms_request(gsa_session *s, int phone_id);
 int gsa_sms_submit(gsa_session *s, int phone_id, const char *code);
+// all in one: asks /auth which number it is, then sends the code there. phone_id goes to gsa_sms_submit.
+// on GSA_ERR_HTTP gsa_last_em() has the http status and apple's text
+int gsa_sms_start(gsa_session *s, int *phone_id);
+// seconds before the 2nd try when apple is busy (503), doubled for the 3rd. default 2
+void gsa_set_retry_delay(unsigned s);
 
 int gsa_app_token(gsa_session *s, const char *app, CFStringRef *token);
 
@@ -73,6 +78,7 @@ const char *gsa_strerror(int r);
 // "password123456" -> ("password", "123456") if the tail is 6 digits. caller frees.
 int gsa_split_appended_code(const char *typed, char **pw, char **code);
 
+int gsa_parse_auth_page(const char *p, size_t n); // phone id from the /auth answer (html or json), 0 = none
 // X-Apple-Identity-Token value: base64(adsid ":" GsIdmsToken), +1
 CFStringRef gsa_identity_token(CFStringRef adsid, CFStringRef idms);
 

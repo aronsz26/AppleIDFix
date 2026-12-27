@@ -67,7 +67,7 @@ other reasons. Use a second Apple account, not your main one. Beta 1 can't sign 
 - FaceTime doesn't work yet (the switch stays off, see above).
 - When Apple's own servers are down, AppleIDFix Classic can't help. Apple's System Status page shows it.
 - Settings may keep showing "Waiting for activation…" under iMessage while iMessage works.
-- Verification codes by text message don't work yet, the tweak tells you when an account needs them.
+- Verification codes by text message are built in but not confirmed on a real account yet.
 - Settings › iCloud can say "Verification failed".
 - Buying paid apps is not tested yet.
 - Apps that never had a version for iOS 6 can't be downloaded.

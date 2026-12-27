@@ -357,6 +357,47 @@ NSString *AIFPetFor(NSString *user, NSString *password) {
     return AIFPetForTimeout(user, password, [NSThread isMainThread] ? 12 : 90);
 }
 
+static void tell(NSString *title, NSString *msg) {
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ ask2(title, msg, NO, YES); });
+}
+
+// sends the code, asks for it (again when it was wrong, 3 times at most) and signs in with it.
+// code: already typed behind the password, else nil
+static int secondFactor(gsa_session *s, int need, NSString *user, NSString *pw, NSString *code, NSString *key) {
+    BOOL sms = need == GSA_NEED_2FA_SMS;
+    int phone = 1, sent = GSA_OK;
+    if (!code) {
+        for (int i = 0; i < 2; i++) {
+            if (i) sleep(2);
+            sent = sms ? gsa_sms_start(s, &phone) : gsa_2fa_request_push(s);
+            AIFLog(@"%s code: request -> %s %s", sms ? "sms" : "device", gsa_strerror(sent), sent ? gsa_last_em(s) : "");
+            if (sent == GSA_OK) break;
+        }
+        if (sent != GSA_OK && sms) {
+            // ios would only say "can't connect", and its daemons try again and again
+            @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT); }
+            tell(@"Text Message Codes", [NSString stringWithFormat:@"Apple didn't send a text message to %@. Please try again later.\n\n"
+                @"It also works with an Apple account that is signed in on a newer iPhone, iPad or Mac.", user]);
+            return need;
+        }
+    }
+    NSString *msg = sms ? [NSString stringWithFormat:@"Enter the verification code sent by text message for %@.", user]
+        : sent == GSA_OK ? [NSString stringWithFormat:@"Enter the verification code shown on your other device for %@.", user]
+        : [NSString stringWithFormat:@"Apple didn't send a code for %@. Get one on a newer iPhone, iPad or Mac: Settings, your name, Sign-In & Security, Get Verification Code.", user];
+    for (int i = 0; i < 3; i++) {
+        if (!code) code = ask(@"Apple ID Verification", msg, YES);
+        if (!code.length) { AIFLog(@"code: canceled"); return need; }
+        int v = sms ? gsa_sms_submit(s, phone, code.UTF8String) : gsa_2fa_submit_code(s, code.UTF8String);
+        AIFLog(@"code: %s (ec %ld) %s", gsa_strerror(v), gsa_last_ec(s), v ? gsa_last_em(s) : "");
+        if (v == GSA_OK) return gsa_login(s, pw.UTF8String);
+        // wrong code: device -21669, sms http 4xx. anything else (network, no answer) won't get better by typing again
+        if (!(v == GSA_ERR_HTTP || (v == GSA_ERR_SERVER && gsa_last_ec(s) == -21669))) return need;
+        code = nil;
+        msg = [NSString stringWithFormat:@"That code was not correct. Enter the verification code for %@ again.", user];
+    }
+    return need;
+}
+
 static void petLogin(NSString *user, NSString *password, NSString *key) {
     @autoreleasepool {
         __block NSString *pet = nil;
@@ -380,26 +421,7 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
 #endif
         int r = gsa_login(s, pw.UTF8String);
         AIFLog(@"gsa login: %s (ec %ld)", gsa_strerror(r), gsa_last_ec(s));
-        if (r == GSA_NEED_2FA_DEVICE) {
-            if (!code) {
-                gsa_2fa_request_push(s);
-                code = ask(@"Apple ID Verification", [NSString stringWithFormat:@"Enter the verification code shown on your other device for %@.", user], YES);
-            }
-            if (code.length && gsa_2fa_submit_code(s, code.UTF8String) == GSA_OK) r = gsa_login(s, pw.UTF8String);
-        } else if (r == GSA_NEED_2FA_SMS) {
-            int sr = code ? GSA_OK : gsa_sms_request(s, 1);
-            if (sr != GSA_OK) {
-                // ios would only say "can't connect", and its daemons try again and again
-                AIFLog(@"sms code: apple didn't send one (%s, ec %ld)", gsa_strerror(sr), gsa_last_ec(s));
-                @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT); }
-                dispatch_async(dispatch_get_global_queue(0, 0), ^{
-                    ask2(@"Text Message Codes", [NSString stringWithFormat:@"%@ gets its verification codes by text message. AppleIDFix Classic can't do that yet.\n\n"
-                        @"It works with an Apple account that is also signed in on a newer iPhone, iPad or Mac.", user], NO, YES);
-                });
-            } else if (!code)
-                code = ask(@"Apple ID Verification", [NSString stringWithFormat:@"Enter the verification code sent by text message for %@.", user], YES);
-            if (code.length && gsa_sms_submit(s, 1, code.UTF8String) == GSA_OK) r = gsa_login(s, pw.UTF8String);
-        }
+        if (r == GSA_NEED_2FA_DEVICE || r == GSA_NEED_2FA_SMS) r = secondFactor(s, r, user, pw, code, key);
         if (r == GSA_OK && gsa_pet(s)) {
             pet = [(__bridge NSString *)gsa_pet(s) copy];
             NSString *adsid = [(__bridge NSString *)gsa_adsid(s) copy] ?: @"";
@@ -413,6 +435,13 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
             // -22406 / -20101: apple id or password wrong
             if (r == GSA_ERR_SERVER && (ec == -22406 || ec == -20101))
                 @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT); }
+            // -27952: apple wants a newer device for this account. never works from here, so say it once and slow down
+            if (r == GSA_ERR_SERVER && ec == -27952) {
+                @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_LOCKED_WAIT); }
+                static dispatch_once_t once;
+                dispatch_once(&once, ^{ tell(@"Can't Sign In", [NSString stringWithFormat:@"Apple only lets %@ sign in on newer devices.\n\n"
+                    @"This can happen when Advanced Data Protection is on. You can turn it off on a newer iPhone, iPad or Mac, or use another Apple account here.", user]); });
+            }
         }
         gsa_session_free(s);
         }

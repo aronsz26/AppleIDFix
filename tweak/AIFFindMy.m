@@ -5,7 +5,10 @@
 // fmipmobile.icloud.com request, so those go out as a newer app on a newer iOS.
 // logs only hosts, paths, versions and key names, never device names or locations.
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import "AIFCore.h"
+
+extern void MSHookMessageEx(Class c, SEL s, IMP n, IMP *o);
 
 static NSString *const kMark = @"com.aronsz26.appleidfix.fmip";
 static char kConn, kStatus, kBuf, kInner;
@@ -175,6 +178,26 @@ static void daemonAuth(NSMutableURLRequest *m, NSString *what) {
     }
 }
 
+static BOOL stayOn(void) { return !g_daemon && !g_friends && [prefVal(@"findMyStaySignedIn", @YES) boolValue]; }
+
+// the app also signs out when the passcode was turned on or off since the last time (its default "s1" against
+// isPasscodeSet). bring "s1" up to date before it looks
+static void (*o_active)(id, SEL, id);
+static void h_active(id self, SEL _cmd, id app) {
+    Class mc = objc_getClass("MCProfileConnection");
+    SEL sh = sel_registerName("sharedConnection"), set = sel_registerName("isPasscodeSet");
+    id conn = stayOn() && [mc respondsToSelector:sh] ? ((id (*)(id, SEL))objc_msgSend)(mc, sh) : nil;
+    NSUserDefaults *ud = [NSClassFromString(@"NSUserDefaults") standardUserDefaults];
+    if ([conn respondsToSelector:set] && [ud objectForKey:@"s1"]) {
+        BOOL now = ((BOOL (*)(id, SEL))objc_msgSend)(conn, set);
+        if ([ud boolForKey:@"s1"] != now) {
+            AIFLog(@"find my: passcode turned %s, staying signed in", now ? "on" : "off");
+            [ud setBool:now forKey:@"s1"];
+        }
+    }
+    o_active(self, _cmd, app);
+}
+
 static BOOL fm_canInit(id cls, SEL _cmd, NSURLRequest *r) {
     if (!isFindMy(r.URL) || !fixOn()) return NO;
     return ![NSClassFromString(@"NSURLProtocol") propertyForKey:kMark inRequest:r];
@@ -222,6 +245,15 @@ static void fm_start(id self, SEL _cmd) {
     if (nci) [m setValue:nci forHTTPHeaderField:@"X-MMe-Client-Info"];
     if (api) [m setValue:prefVal(@"findMyAPIVersion", @"3.0") forHTTPHeaderField:@"X-Apple-Find-API-Ver"];
     }
+    // the app only stays signed in ("Forever") when the phone has a passcode and the app uses the phone's own icloud
+    // account. otherwise it asks as "Guest" and apple ends the session after 15 minutes (sessionLifespan 900000).
+    // we always ask for "Forever", so the app stays signed in until "Sign Out". pref findMyStaySignedIn (default on)
+    NSString *scheme = [req valueForHTTPHeaderField:@"X-Apple-AuthScheme"];
+    if (!g_daemon && !logOnly() && [scheme isEqualToString:@"Guest"] && stayOn()) {
+        [m setValue:@"Forever" forHTTPHeaderField:@"X-Apple-AuthScheme"];
+        scheme = @"Guest -> Forever";
+    }
+    if (scheme && [what hasSuffix:@"initClient"]) AIFLog(@"find my: %@ scheme %@", what, scheme);
     BOOL usedAlt = NO;
     if (g_daemon && [what rangeOfString:@"register"].location != NSNotFound) {
         daemonAuth(m, what);
@@ -422,7 +454,7 @@ static void logAnswer(id self) {
         for (NSString *k in sc) {
             NSString *lk = k.lowercaseString;
             if ([lk rangeOfString:@"version"].location != NSNotFound || [lk rangeOfString:@"update"].location != NSNotFound ||
-                [lk rangeOfString:@"min"].location != NSNotFound || [lk rangeOfString:@"upgrade"].location != NSNotFound)
+                [lk rangeOfString:@"min"].location != NSNotFound || [lk rangeOfString:@"lifespan"].location != NSNotFound || [lk rangeOfString:@"upgrade"].location != NSNotFound)
                 [ver addObject:[NSString stringWithFormat:@"%@=%@", k, sc[k]]];
         }
         if (ver.count) AIFLog(@"find my: serverContext %@", [ver componentsJoinedByString:@" "]);
@@ -480,5 +512,8 @@ void AIFInstallFindMy(BOOL daemon, BOOL friends) {
     class_addMethod(c, @selector(connection:didFailWithError:), (IMP)fm_fail, "v@:@@");
     objc_registerClassPair(c);
     [base registerClass:c];
+    Class ad = objc_getClass("AppDelegate");
+    if (stayOn() && fixOn() && objc_getClass("FMIPAccount") && class_getInstanceMethod(ad, @selector(applicationDidBecomeActive:)))
+        MSHookMessageEx(ad, @selector(applicationDidBecomeActive:), (IMP)h_active, (IMP *)&o_active);
     AIFLog(@"find my: url protocol on %d (app %@, os %@)", fixOn(), appVer(), osVer());
 }

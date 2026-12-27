@@ -25,6 +25,8 @@ ap.add_argument('port', type=int)
 ap.add_argument('--mode', default='device')
 ap.add_argument('--proto', default='s2k')
 ap.add_argument('--bad-m2', action='store_true')
+ap.add_argument('--html-auth', action='store_true')  # /auth as web page + cookie, like apple
+ap.add_argument('--busy', type=int, default=0)  # answer the first n login posts with 503
 args = ap.parse_args()
 
 SALT = secrets.token_bytes(16)
@@ -100,6 +102,17 @@ class H(BaseHTTPRequestHandler):
                     return self.plist({'ec': 0, 'em': ''})
                 log('2fa code wrong')
                 return self.plist({'ec': -21669, 'em': 'Incorrect verification code.'})
+            if self.path == '/auth' and args.html_auth:
+                self.check_identity()
+                page = ('<html><script type="application/json" class="boot_args">'
+                        '{"direct":{"phoneNumberVerification":{"trustedPhoneNumber":{"id":3,"nonFTEU":true}}}}</script></html>').encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.send_header('Set-Cookie', 'dslang=US-EN; Path=/')
+                self.send_header('Set-Cookie', 'aa=MOCKCOOKIE; Path=/; Secure')
+                self.send_header('Content-Length', str(len(page)))
+                self.end_headers()
+                return self.wfile.write(page)
             if self.path == '/auth':
                 self.check_identity()
                 return self.reply(200, json.dumps({'trustedPhoneNumbers': [
@@ -124,9 +137,17 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if self.path == '/auth/verify/phone/securitycode':
+            if self.path == '/auth/verify/phone/put?referrer=/auth' and args.html_auth:
                 self.check_identity()
                 b = json.loads(self.body())
+                assert b['mode'] == 'sms' and b['phoneNumber']['id'] == 3
+                assert self.headers.get('Cookie') == 'aa=MOCKCOOKIE'
+                log('sms sent (web)')
+                return self.reply(200, b'{}', 'application/json')
+            if self.path.split('?')[0] == '/auth/verify/phone/securitycode':
+                self.check_identity()
+                b = json.loads(self.body())
+                assert b['phoneNumber']['id'] == (3 if args.html_auth else 1)
                 if b['securityCode']['code'] == CODE:
                     state['validated'] = True
                     log('sms code ok')
@@ -138,7 +159,12 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(404)
             if self.headers.get('Content-Type') != 'text/x-xml-plist':
                 raise ValueError('content type')
-            req = plistlib.loads(self.body())
+            raw = self.body()
+            if args.busy > 0:
+                args.busy -= 1
+                log('busy')
+                return self.reply(503, b'<html>busy</html>', 'text/html')
+            req = plistlib.loads(raw)
             assert req['Header']['Version'] == '1.0.1'
             r = req['Request']
             need_anisette(r['cpd'], r['o'])

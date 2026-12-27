@@ -218,24 +218,8 @@ static int do_2fa(gsa_session *s, int r) {
         r = gsa_2fa_submit_code(s, code);
     } else if (r == GSA_NEED_2FA_SMS) {
         step("2FA per SMS");
-        CFArrayRef ph = NULL;
         int id = 1;
-        r = gsa_sms_phones(s, &ph);
-        if (r == GSA_OK && ph) {
-            for (CFIndex i = 0; i < CFArrayGetCount(ph); i++) {
-                CFDictionaryRef p = CFArrayGetValueAtIndex(ph, i);
-                CFNumberRef n = CFDictionaryGetValue(p, CFSTR("id"));
-                CFStringRef num = CFDictionaryGetValue(p, CFSTR("numberWithDialCode"));
-                int pid = 0;
-                char nb[128] = "?";
-                if (n) CFNumberGetValue(n, kCFNumberIntType, &pid);
-                if (num) CFStringGetCString(num, nb, sizeof nb, kCFStringEncodingUTF8);
-                printf("   [%d] %s\n", pid, nb);
-                if (i == 0) id = pid;
-            }
-            CFRelease(ph);
-        }
-        r = gsa_sms_request(s, id);
+        r = gsa_sms_start(s, &id);
         printf("   SMS angefordert an Nummer %d: %s\n", id, gsa_strerror(r));
         if (r) return r;
         code = o.code ? strdup(o.code) : o.mock ? strdup("123456") : prompt_line("SMS-Code: ");

@@ -3,6 +3,7 @@
 // hooks for the iOS 6 sign-in paths
 // on by default after installing, the Enabled switch turns everything off.
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <fcntl.h>
@@ -124,8 +125,37 @@ static void aifFillEmptyURL(id req, NSMutableURLRequest *m) {
     AIFLog(@"   empty url, using %@", path);
 }
 
+// apple's dialog in an answer as one log line, without mail addresses
+static NSString *aifDialogText(NSDictionary *d) {
+    NSMutableArray *o = [NSMutableArray array];
+    for (NSString *k in @[@"ErrorID", @"DialogType", @"localizedError", @"Header", @"Body", @"description"]) {
+        if (!d[k]) continue;
+        NSString *v = [d[k] description];
+        if (v.length > 300) v = [v substringToIndex:300];
+        NSRegularExpression *mail = [NSRegularExpression regularExpressionWithPattern:@"[^\\s<>\"]+@[^\\s<>\"]+" options:0 error:NULL];
+        v = [mail stringByReplacingMatchesInString:v options:0 range:NSMakeRange(0, v.length) withTemplate:@"<mail>"];
+        [o addObject:[NSString stringWithFormat:@"%@=%@", k, v]];
+    }
+    return [o componentsJoinedByString:@" | "];
+}
+
 // --- iCloud / Apple ID (Preferences, Setup, accountsd) ---
 %group AA
+
+// icloud tokens belong to the client they were made for. signing in (login_or_create_account) happens as the
+// iphone, so everything that uses the token has to come from the iphone too. with our windows client info apple
+// says 401 UNAUTHORIZED, ios asks for the password, and the token from that prompt was a windows one: 500 on
+// get_account_settings and 401 for find my (4S, 27.12.2026: same token, plain 200, windows 401).
+// only the requests that carry the PET in the body (loginDelegates, createDelegateAccounts) need the gsa headers.
+static BOOL g_winAuth;  // aifICloudLogin's second try, with our headers
+static BOOL aifPlainRequest(id req) {
+    static NSSet *names;
+    if (!names) names = [NSSet setWithObjects:@"AAUpdateProvisioningRequest", @"AAAuthenticateRequest", @"AAUpdateAccountRequest",
+                         @"AAAddEmailUIRequest", @"AAEmailVettingRequest", @"AAEmailLookupRequest", @"QuotaInfoRequest", nil];
+    NSString *n = NSStringFromClass([req class]);
+    if (g_winAuth && [n isEqualToString:@"AAAuthenticateRequest"]) return NO;
+    return [names containsObject:n] && [g_prefsBool(@"plainTokenRequests", @YES) boolValue];
+}
 
 %hook AARequest
 - (id)urlRequest {
@@ -143,7 +173,7 @@ static void aifFillEmptyURL(id req, NSMutableURLRequest *m) {
     // configurations/init needs no credential. with the windows client-info apple hands back a
     // windows config without the iosbuddy loginDelegates url, and the token fetch then posts to "/"
     BOOL isConfig = [m.URL.path hasPrefix:@"/configurations"];
-    if (active(@"icloud") && appleHost(m.URL) && ![NSThread isMainThread] && !skipAnisetteHere && !isConfig) AIFDecorate(m);
+    if (active(@"icloud") && appleHost(m.URL) && ![NSThread isMainThread] && !skipAnisetteHere && !isConfig && !aifPlainRequest(self)) AIFDecorate(m);
     if (isLoginOrCreate || [m.URL.path rangeOfString:@"createDelegateAccounts"].location != NSNotFound) {
         NSArray *hk = [[m allHTTPHeaderFields] allKeys];
         AIFLog(@"   req headers: %@", [[hk sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]);
@@ -188,9 +218,9 @@ static BOOL aifIsDsid(NSString *u) {
     AIFLog(@"account settings: %@ auth%@", aifIsDsid(u) ? @"token" : @"password", empty ? @", but it's empty" : @"");
     if (!active(@"icloud")) return m;
     if (aifIsDsid(u) && !empty) {
-        // sign-in service down: without its data apple says 401 and ios asks for a password it can't use.
-        // a network error is the honest answer then
-        if (![NSThread isMainThread] && ![m valueForHTTPHeaderField:@"X-Apple-I-MD"]) deadEnd(m, @"account settings, no anisette");
+        // only with our headers (pref plainTokenRequests off): sign-in service down, then apple says 401 and ios
+        // asks for a password it can't use. a network error is the honest answer then
+        if (!aifPlainRequest(self) && ![NSThread isMainThread] && ![m valueForHTTPHeaderField:@"X-Apple-I-MD"]) deadEnd(m, @"account settings, no anisette");
         return m;
     }
     // only a pet that's already there, opening a settings page must not start a login
@@ -207,18 +237,31 @@ static BOOL aifIsDsid(NSString *u) {
 static NSString *g_dlUser, *g_dlPw;  // only between the request and its answer
 static NSObject *dlLock(void) { static NSObject *l; static dispatch_once_t o; dispatch_once(&o, ^{ l = [NSObject new]; }); return l; }
 
-static NSDictionary *aifICloudLogin(NSString *user, NSString *pw) {
-    Class c = objc_getClass("AAAuthenticateRequest");
-    // never a second gsa login for this, only with the pet that's already there
-    if (!c || !AIFHasPet(user, pw)) return nil;
-    NSMutableURLRequest *m = [[(AAAuthenticateRequest *)[c alloc] initWithUsername:user password:pw] urlRequest];
+static NSDictionary *aifICloudLoginOnce(NSString *user, NSString *pw, BOOL win) {
+    NSMutableURLRequest *m;
+    @synchronized(dlLock()) {
+        g_winAuth = win;
+        m = [[(AAAuthenticateRequest *)[objc_getClass("AAAuthenticateRequest") alloc] initWithUsername:user password:pw] urlRequest];
+        g_winAuth = NO;
+    }
     if (![m isKindOfClass:MReq()] || ![m.URL.scheme isEqualToString:@"https"] || !appleHost(m.URL)) return nil;
     m.timeoutInterval = [NSThread isMainThread] ? 8 : 15;
     NSHTTPURLResponse *r = nil;
     NSData *d = [NSClassFromString(@"NSURLConnection") sendSynchronousRequest:m returningResponse:&r error:NULL];
     id p = d.length ? [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL] : nil;
-    AIFLog(@"icloud token: authenticate -> %ld", (long)([r respondsToSelector:@selector(statusCode)] ? r.statusCode : -1));
-    return [p isKindOfClass:[NSDictionary class]] ? p : nil;
+    AIFLog(@"icloud token: authenticate (%s) -> %ld", win ? "windows" : "iphone", (long)([r respondsToSelector:@selector(statusCode)] ? r.statusCode : -1));
+    if (![p isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *t = p[@"tokens"];
+    if ([t isKindOfClass:[NSDictionary class]] && [t[@"mmeAuthToken"] isKindOfClass:[NSString class]] && [t[@"mmeAuthToken"] length]) return p;
+    if (p[@"ErrorID"] || p[@"localizedError"]) AIFLog(@"icloud token: apple says %@", aifDialogText(p));
+    return nil;
+}
+
+static NSDictionary *aifICloudLogin(NSString *user, NSString *pw) {
+    // never a second gsa login for this, only with the pet that's already there
+    if (!objc_getClass("AAAuthenticateRequest") || !AIFHasPet(user, pw)) return nil;
+    // as the iphone, so the token fits find my and the icloud settings. the windows one is only better than nothing
+    return aifICloudLoginOnce(user, pw, NO) ?: aifICloudLoginOnce(user, pw, YES);
 }
 
 static NSData *aifAddICloudToken(NSData *data) {
@@ -285,6 +328,15 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
             AIFLog(@"   delegate %@ params %@", dk, pk.count ? [pk componentsJoinedByString:@" "] : @"(none)");
         }
     AIFLog(@"   req headers %@", [[[[m allHTTPHeaderFields] allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]);
+    // accountsd renews/verifies apple id accounts with no id and no password (ios 6 keeps none). apple always says
+    // status 1 and after that the find my/icloud tokens of the phone get 401 (xpb4me: 14:30 + 18:14, signed out
+    // both times). it can never work, so it doesn't go out. pref emptyDelegates: block (default), send
+    if ([what isEqualToString:@"loginDelegates"] && !u.length && !p.length && active(@"icloud")
+        && ![g_prefsBool(@"emptyDelegates", @"block") isEqual:@"send"]) {
+        AIFLog(@"loginDelegates without apple id: not sent, keeps the tokens");
+        deadEnd(m, @"empty loginDelegates");
+        return;
+    }
     if (!active(@"icloud") || !u || !p) return;
     NSString *pet = AIFPetFor(u, p);
     if (!pet) { deadEnd(m, what); return; }
@@ -326,6 +378,9 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
             for (NSString *k in @[@"status", @"status-message", @"statusMessage", @"error", @"title", @"message"])
                 if (d[k]) [msgs addObject:[NSString stringWithFormat:@"%@=%@", k, d[k]]];
             AIFLog(@"   body keys %@ %@", [[d allKeys] componentsJoinedByString:@","], [msgs componentsJoinedByString:@" "]);
+            // apple's dialog (401 on get_account_settings): the text says why. mails are cut out
+            if (d[@"ErrorID"] || d[@"localizedError"])
+                AIFLog(@"   apple says %@", aifDialogText(d));
 #ifdef DEBUG
             AIFDebugBody(d);
 #endif
@@ -355,6 +410,25 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
 // from older sign-in tries, for those the alert even says "(null)".
 // - no username: can't be renewed at all, don't ask apple, report failed (try later)
 // - otherwise: let the plugin ask, but a rejected renewal becomes failed, so a cancel doesn't sign out
+// verify goes to the same plugin and sends the same empty loginDelegates (xpb4me 18:14, no "renew:" line).
+// handler gets (nil, error) like accountsd's own "missing plugin" answer
+static BOOL aifSkipVerify(id acc, NSString *how, void (^h)(id, NSError *)) {
+    NSString *type = nil; BOOL user = NO;
+    @try {
+        type = [[acc valueForKey:@"accountType"] valueForKey:@"identifier"];
+        user = [[acc valueForKey:@"username"] length] > 0;
+    } @catch (id e) {}
+    if (![type hasPrefix:@"com.apple.account.Apple"] || !active(@"icloud")) return NO;
+    AIFLog(@"verify%@: %@ user %d", how, type, user);
+    if (user) return NO;
+    AIFLog(@"verify: %@ without apple id, not asking apple", type);
+    if (h) {
+        void (^hc)(id, NSError *) = [h copy];
+        dispatch_async(dispatch_get_global_queue(0, 0), ^{ hc(nil, [NSError errorWithDomain:@"com.aronsz26.appleidfix" code:1 userInfo:nil]); });
+    }
+    return YES;
+}
+
 %group Renew
 // the manager is there from the start, the apple id plugin bundle only gets loaded on the first renewal
 %hook ACDAuthenticationPluginManager
@@ -382,6 +456,16 @@ static void swapBodyPassword(NSMutableURLRequest *m, NSString *what) {
         h(out, e);
     } : nil;
     %orig(acc, store, wrapped);
+}
+
+- (void)verifyCredentialsForAccount:(id)acc client:(id)client saveWhenAuthorized:(BOOL)save handler:(void (^)(id, NSError *))h {
+    if (aifSkipVerify(acc, save ? @" (save)" : @"", h)) return;
+    %orig;
+}
+
+- (void)verifyCredentialsForAccount:(id)acc client:(id)client handler:(void (^)(id, NSError *))h {
+    if (aifSkipVerify(acc, @"", h)) return;
+    %orig;
 }
 %end
 %end

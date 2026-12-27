@@ -46,6 +46,11 @@ run('trusted device 2fa', ['--mode', 'device'], ['--mock', 'MOCK', '--yes'], 0,
     ['needs code from trusted device', 'Push angefordert: ok', 'Code geprüft: ok', 'PET: da'])
 run('sms 2fa', ['--mode', 'sms'], ['--mock', 'MOCK', '--yes'], 0,
     ['needs sms code', 'SMS angefordert an Nummer 1: ok', 'Code geprüft: ok', 'PET: da'])
+run('sms 2fa, /auth as web page', ['--mode', 'sms', '--html-auth'], ['--mock', 'MOCK', '--yes'], 0,
+    ['SMS angefordert an Nummer 3: ok', 'Code geprüft: ok', 'PET: da'])
+run('wrong sms code', ['--mode', 'sms', '--html-auth'], ['--mock', 'MOCK', '--yes', '--code', '000000'], 1, ['Code geprüft: http error'])
+run('busy twice, then ok', ['--mode', 'none', '--busy', '2'], ['--mock', 'MOCK', '--yes'], 0, ['PET: da'])
+run('busy too long', ['--mode', 'none', '--busy', '9'], ['--mock', 'MOCK', '--yes'], 1, ['unexpected answer'])
 run('wrong 2fa code', ['--mode', 'device'], ['--mock', 'MOCK', '--yes', '--code', '000000'], 1,
     ['Code geprüft: server error'])
 run('s2k_fo', ['--mode', 'none', '--proto', 's2k_fo'], ['--mock', 'MOCK', '--yes'], 0, ['PET: da'])
