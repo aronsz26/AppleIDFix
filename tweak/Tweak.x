@@ -1895,6 +1895,10 @@ static void addImageStoreBagOnly(const struct mach_header *mh, intptr_t slide) {
     }
 }
 
+static void addImageGameCenter(const struct mach_header *mh, intptr_t slide) {
+    AIFHookGameCenterPage();
+}
+
 static void addImage(const struct mach_header *mh, intptr_t slide) {
     tryInit();
 }
@@ -1977,6 +1981,15 @@ static void prefsChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
             AIFInstallFindMy(YES, NO);
             if (objc_getClass("AOSFindBaseAccount") && [g_prefsBool(@"findMyRegFix", @YES) boolValue]) { %init(FMIPReg); AIFLog(@"hooked find my device account"); }
             AIFLog(@"loaded in %@ (find my device)", proc);
+            return;
+        }
+        if ([bid hasPrefix:@"com.apple.gamecenter"] || [proc hasPrefix:@"Game Center"]) {
+            // Game Center app and GameCenterUIService (its sheets inside games): only the web page, the sign-in is in gamed
+            if (active(@"gamecenter")) {
+                AIFInstallGameCenter();
+                _dyld_register_func_for_add_image(addImageGameCenter);
+            }
+            AIFLog(@"loaded in %@ (%@)", proc, bid);
             return;
         }
         if ([proc isEqualToString:@"AppStore"] || [proc isEqualToString:@"MobileStore"]) {

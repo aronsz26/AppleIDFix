@@ -41,6 +41,10 @@ NSString *AIFAskUser(NSString *title, NSString *msg, BOOL field);
 // (ios 6 can't talk to cloudflare). the prefs bundle finds it with dlsym. 0 = sent, body = server answer
 int AIFPostReport(CFDataRef gz, CFDataRef *answer);
 
+// AIFGameCenter.m, only in the Game Center app
+void AIFInstallGameCenter(void);
+void AIFHookGameCenterPage(void);
+
 // "Basic base64(user:pw)" helpers
 BOOL AIFParseBasic(NSString *auth, NSString **user, NSString **pw);
 NSString *AIFMakeBasic(NSString *user, NSString *pw);

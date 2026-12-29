@@ -12,7 +12,7 @@ chown root:wheel /usr/libexec/aif-push && chmod 4755 /usr/libexec/aif-push
 [ -d /var/mobile/Documents ] || { mkdir -p /var/mobile/Documents && chown mobile:mobile /var/mobile/Documents && chmod 755 /var/mobile/Documents; } || true
 # daemons that were already running don't have the tweak yet. they come back on demand
 # (launchctl fails after a tethered boot, so kill -9)
-for p in itunesstored accountsd imagent gamed apsd aosnotifyd Preferences AppStore MobileStore FindMyiPhone FindMyFriends; do
+for p in itunesstored accountsd imagent gamed apsd aosnotifyd Preferences AppStore MobileStore FindMyiPhone FindMyFriends "Game Center~iphone" "Game Center~ipad" GameCenterUIService; do
   killall -9 "$p" 2>/dev/null || true
 done
 # springboard shows the code window for gamed: ask cydia for a respring

@@ -12,10 +12,11 @@ TWEAK_NAME = AppleIDFix
 GSA = ../lib/gsa
 MBED = ../third_party/mbedtls
 
-AppleIDFix_FILES = Tweak.x AIFCore.m AIFDebug.m AIFFindMy.m $(wildcard $(GSA)/*.c) $(wildcard $(MBED)/library/*.c)
+AppleIDFix_FILES = Tweak.x AIFCore.m AIFDebug.m AIFFindMy.m AIFGameCenter.m $(wildcard $(GSA)/*.c) $(wildcard $(MBED)/library/*.c)
 AppleIDFix_CFLAGS = -fobjc-arc -DGSA_IOS6=1 -DMBEDTLS_USER_CONFIG_FILE='"gsa_mbedtls_user.h"' -I$(GSA) -I$(MBED)/include -I$(MBED)/library -Wno-unused-command-line-argument
 AIFDebug.m_CFLAGS = -fno-objc-arc
 AppleIDFix_FRAMEWORKS = Foundation CoreFoundation Security
+AppleIDFix_LIBRARIES = z
 # the 9.3 sdk only lists _platform_mem*/str* (iOS 7+), iOS 6 has them in libsystem_c -> look up at runtime
 AppleIDFix_LDFLAGS = $(foreach f,memset memcpy memmove memcmp memchr memccpy bzero strchr strcmp strncmp,-Wl,-U,_$(f))
 

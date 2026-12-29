@@ -46,10 +46,17 @@ test: $(B)/test_gsa $(B)/test_alerts
 	$(B)/test_gsa
 	$(B)/test_alerts 2>/dev/null
 
+# loads apple's real files (no sign-in), needs internet
+$(B)/test_gc: tests/test_gc.m tweak/AIFGameCenter.m tweak/AIFCore.h $(B)/libgsa.a $(B)/libmbedtls.a
+	$(CC) $(CFLAGS) -Wno-deprecated-declarations -fobjc-arc $< $(B)/libgsa.a $(B)/libmbedtls.a $(LDLIBS) -framework Foundation -lz -o $@
+
+gctest: $(B)/test_gc
+	$(B)/test_gc
+
 mocktest: $(B)/login-test
 	python3 tests/run_mock.py $(B)/login-test
 
 clean:
 	rm -rf build
 
-.PHONY: all test mocktest clean
+.PHONY: all test gctest mocktest clean
