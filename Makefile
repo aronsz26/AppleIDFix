@@ -39,8 +39,12 @@ $(B)/test_gsa: tests/test_gsa.c $(B)/libgsa.a $(B)/libmbedtls.a
 $(B)/login-test: tools/login-test/login_test.c $(B)/libgsa.a $(B)/libmbedtls.a
 	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
 
-test: $(B)/test_gsa
+$(B)/test_alerts: tests/test_alerts.m tweak/AIFCore.m tweak/AIFCore.h $(B)/libgsa.a $(B)/libmbedtls.a
+	$(CC) $(CFLAGS) -fobjc-arc $< $(B)/libgsa.a $(B)/libmbedtls.a $(LDLIBS) -framework Foundation -o $@
+
+test: $(B)/test_gsa $(B)/test_alerts
 	$(B)/test_gsa
+	$(B)/test_alerts 2>/dev/null
 
 mocktest: $(B)/login-test
 	python3 tests/run_mock.py $(B)/login-test

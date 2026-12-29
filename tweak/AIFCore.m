@@ -28,7 +28,8 @@ extern const CFStringRef kCFUserNotificationTextFieldValuesKey;
 
 static NSDictionary *g_prefs;
 static NSMutableDictionary *g_cache; // key -> @{pet, exp, adsid}
-static NSMutableDictionary *g_bad;   // key -> until (apple said wrong password)
+static NSMutableDictionary *g_bad;   // key -> @{until, why}: not trying again before that
+enum { BAD_PASSWORD = 1, BAD_SMS, BAD_NEWER_DEVICE };
 #define AIF_BAD_PW_WAIT 900
 // apple locked the account: leave it alone in every process. user hash -> until, no id or password inside
 #define AIF_LOCKED_WAIT 900
@@ -263,6 +264,55 @@ static NSString *cacheKey(NSString *user, NSString *pw) {
 
 static void petLogin(NSString *user, NSString *password, NSString *key);
 
+static void tell(NSString *title, NSString *msg) {
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ ask2(title, msg, NO, YES); });
+}
+
+// alert about a sign-in that failed or has to wait. in an app somebody just tapped sign in, so show it
+// every time. daemons try again on their own for hours: once per hour and password, or it never stops
+static void tellFailed(NSString *key, NSString *kind, BOOL always, NSString *title, NSString *msg) {
+    static NSMutableDictionary *last;
+    static BOOL open;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ last = [NSMutableDictionary new]; });
+    BOOL daemon = [@[@"accountsd", @"imagent", @"gamed", @"apsd", @"itunesstored", @"aosnotifyd"]
+                   containsObject:[NSProcessInfo processInfo].processName];
+    NSString *k = [kind stringByAppendingString:key];
+    @synchronized(last) {
+        double now = CFAbsoluteTimeGetCurrent(), ago = last[k] ? now - [last[k] doubleValue] : -1;
+        if (!always && (open || (ago >= 0 && ago < (daemon ? 3600 : 5)))) return;
+        last[k] = @(now);
+        open = YES;
+    }
+    AIFLog(@"alert: %@", kind);
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        ask2(title, msg, NO, YES);
+        @synchronized(last) { open = NO; }
+    });
+}
+
+static NSString *minutes(double left) {
+    int m = (int)((left + 59) / 60);
+    return m <= 1 ? @"1 minute" : [NSString stringWithFormat:@"%d minutes", m];
+}
+
+static void setBad(NSString *key, int why) {
+    @synchronized(g_cache) { g_bad[key] = @{@"until": @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT), @"why": @(why)}; }
+}
+
+static void tellWait(NSString *user, NSString *key, int why, double left) {
+    NSString *m = minutes(left), *msg;
+    if (why == BAD_SMS)
+        msg = [NSString stringWithFormat:@"Apple didn't send a text message to %@. You can try again in %@.", user, m];
+    else if (why == BAD_NEWER_DEVICE)
+        msg = [NSString stringWithFormat:@"Apple only lets %@ sign in on newer devices. You can try again in %@.\n\n"
+            @"If Advanced Data Protection is on, turn it off on a newer iPhone, iPad or Mac first.", user, m];
+    else
+        msg = [NSString stringWithFormat:@"Apple said this password for %@ is wrong. You can try the same password again in %@.\n\n"
+            @"If it was a typo, enter the correct password now. The wait is there so Apple doesn't lock your account.", user, m];
+    tellFailed(key, @"wait", NO, @"Please Wait", msg);
+}
+
 static double lockedLeft(NSString *user) {
     NSString *k = cacheKey(user, @"");
     @synchronized(g_cache) {
@@ -283,10 +333,9 @@ static void setLocked(NSString *user) {
         if (![f writeToFile:AIF_LOCKED_FILE atomically:YES]) AIFLog(@"locked: no shared note, only this process waits");
     }
     // ios itself only says "incorrect password" here
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        ask2(@"Apple Account Locked", [NSString stringWithFormat:@"Apple locked %@ for security reasons. Your password may still be correct.\n\n"
-            @"Unlock it at iforgot.apple.com on another device. Then wait 15 minutes before you sign in here again.", user], NO, YES);
-    });
+    tellFailed(cacheKey(user, @""), @"locked", YES, @"Apple Account Locked",
+        [NSString stringWithFormat:@"Apple locked %@ for security reasons. Your password may still be correct.\n\n"
+            @"Unlock it at iforgot.apple.com on another device. Then wait 15 minutes before you sign in here again.", user]);
 }
 
 static NSString *cachedPet(NSString *user, NSString *password) {
@@ -315,6 +364,9 @@ NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout) {
     double locked = lockedLeft(user);
     if (locked > 0) {
         AIFLog(@"apple locked this account, not trying (%.0f s left)", locked);
+        tellFailed(cacheKey(user, @""), @"locked", NO, @"Please Wait",
+            [NSString stringWithFormat:@"Apple locked %@ for security reasons. You can try again here in %@.\n\n"
+                @"Unlock it first at iforgot.apple.com on another device.", user, minutes(locked)]);
         return nil;
     }
 
@@ -322,9 +374,10 @@ NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout) {
     // daemons retry on their own (our dead end looks like a network error to them). every retry with
     // the same wrong password would count towards apple locking the id, so wait before trying it again
     @synchronized(g_cache) {
-        double left = [g_bad[key] doubleValue] - CFAbsoluteTimeGetCurrent();
+        double left = [g_bad[key][@"until"] doubleValue] - CFAbsoluteTimeGetCurrent();
         if (left > 0) {
             AIFLog(@"failed a moment ago, not trying again yet (%.0f s left)", left);
+            tellWait(user, key, [g_bad[key][@"why"] intValue], left);
             return nil;
         }
     }
@@ -357,10 +410,6 @@ NSString *AIFPetFor(NSString *user, NSString *password) {
     return AIFPetForTimeout(user, password, [NSThread isMainThread] ? 12 : 90);
 }
 
-static void tell(NSString *title, NSString *msg) {
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{ ask2(title, msg, NO, YES); });
-}
-
 // sends the code, asks for it (again when it was wrong, 3 times at most) and signs in with it.
 // code: already typed behind the password, else nil
 static int secondFactor(gsa_session *s, int need, NSString *user, NSString *pw, NSString *code, NSString *key) {
@@ -375,7 +424,7 @@ static int secondFactor(gsa_session *s, int need, NSString *user, NSString *pw, 
         }
         if (sent != GSA_OK && sms) {
             // ios would only say "can't connect", and its daemons try again and again
-            @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT); }
+            setBad(key, BAD_SMS);
             tell(@"Text Message Codes", [NSString stringWithFormat:@"Apple didn't send a text message to %@. Please try again later.\n\n"
                 @"It also works with an Apple account that is signed in on a newer iPhone, iPad or Mac.", user]);
             return need;
@@ -433,11 +482,18 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
             // -20209 / -20751: locked by apple. the daemons would go on trying for minutes
             if (r == GSA_ERR_SERVER && (ec == -20209 || ec == -20751)) setLocked(user);
             // -22406 / -20101: apple id or password wrong
-            if (r == GSA_ERR_SERVER && (ec == -22406 || ec == -20101))
-                @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT); }
+            if (r == GSA_ERR_SERVER && (ec == -22406 || ec == -20101)) setBad(key, BAD_PASSWORD);
+            // ios would show both as a wrong password. -20970: no such apple id, or apple wants something new in the request
+            if (r == GSA_ERR_SERVER && ec == -20970)
+                tellFailed(key, @"-20970", NO, @"Can't Sign In", [NSString stringWithFormat:@"Apple didn't accept the sign-in for %@ (error -20970).\n\n"
+                    @"Check that the Apple ID is spelled correctly. If it is, please send a report in Settings > AppleIDFix Classic.", user]);
+            // -29004: apple doesn't like the machine identity from our service
+            if (r == GSA_ERR_SERVER && ec == -29004)
+                tellFailed(key, @"-29004", NO, @"Can't Sign In", [NSString stringWithFormat:@"Apple refused the sign-in for %@ (error -29004). This is not about your password.\n\n"
+                    @"Try again in a few minutes. If it keeps happening, please send a report in Settings > AppleIDFix Classic.", user]);
             // -27952: apple wants a newer device for this account. never works from here, so say it once and slow down
             if (r == GSA_ERR_SERVER && ec == -27952) {
-                @synchronized(g_cache) { g_bad[key] = @(CFAbsoluteTimeGetCurrent() + AIF_LOCKED_WAIT); }
+                setBad(key, BAD_NEWER_DEVICE);
                 static dispatch_once_t once;
                 dispatch_once(&once, ^{ tell(@"Can't Sign In", [NSString stringWithFormat:@"Apple only lets %@ sign in on newer devices.\n\n"
                     @"This can happen when Advanced Data Protection is on. You can turn it off on a newer iPhone, iPad or Mac, or use another Apple account here.", user]); });

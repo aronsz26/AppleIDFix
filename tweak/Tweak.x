@@ -635,6 +635,7 @@ static NSString *aifNumbersOnly(id info) {
 // --- App Store / iTunes (itunesstored) ---
 static char kAIFNativeOp;   // on the ISStoreURLOperation: this is our native/fast request
 static char kAIFStoreResp;  // on the AuthenticateAttemptOperation: what native/fast answered
+static char kAIFStoreHTTP;  // on both operations, same dictionary: http status + retry-after
 static char kAIFStoreParams; // on the AuthenticateAttemptOperation: last authenticate parameters (iOS 6.0 body)
 
 // iOS 6.0 (10A403/10A407/...) differs from 6.1 (itunesstored 842.8 vs 858.20, checked in both binaries):
@@ -717,7 +718,61 @@ static BOOL aifEndsWithCode(NSString *pw) {
     return [t rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
 }
 
+// apple's sign-in server answers the same good request with 200, 204, 404, 429 or 5xx, seemingly at random.
+// iOS 6 turns every 4xx/5xx into SSErrorDomain 109 and gives up.
+// none of these answers say anything about the password, so the same request may go out again.
+static BOOL aifStoreTransient(NSError *e, NSDictionary *http, NSDictionary *resp) {
+    NSInteger st = [http[@"status"] integerValue];
+    if (st == 204 || st == 403 || st == 404 || st == 429 || (st >= 500 && st < 600)) return YES;
+    return st == 200 && resp[@"empty"] && ![e.domain isEqualToString:@"SSServerErrorDomain"];
+}
+
+// seconds to wait before try n (1 = first retry), -1: apple wants a longer break, stop
+static NSInteger aifStoreDelay(NSDictionary *http, int n) {
+    NSInteger d = n == 1 ? 3 : n == 2 ? 6 : 10;
+    NSInteger ra = [http[@"retry"] integerValue];
+    if (ra > 45) return -1;
+    return MAX(d, ra + (ra > 0 ? 1 : 0));
+}
+
+// one send, again after a short wait when apple's server only had a hiccup (3 more times at most)
+static BOOL aifStoreSend(id op, NSError **error, BOOL (^send)(NSError **)) {
+    for (int n = 1;; n++) {
+        if (error) *error = nil;
+        NSMutableDictionary *http = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(op, &kAIFStoreResp, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(op, &kAIFStoreHTTP, http, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        BOOL ok = send(error);
+        NSError *e = error ? *error : nil;
+        if (ok || !active(@"store") || !aifStoreTransient(e, http, objc_getAssociatedObject(op, &kAIFStoreResp))) return ok;
+        NSInteger wait = n > 3 ? -1 : aifStoreDelay(http, n);
+        AIFLog(@"store: http %@, error %@ %ld -> %@", http[@"status"], e.domain, (long)e.code,
+            wait < 0 ? @"giving up" : [NSString stringWithFormat:@"try %d in %ld s", n + 1, (long)wait]);
+        if (wait < 0) return ok;
+        for (NSInteger i = 0; i < wait * 4; i++) {
+            if ([op respondsToSelector:@selector(isCancelled)] && [op isCancelled]) return ok;
+            usleep(250000);
+        }
+    }
+}
+
 %group Store
+
+%hook ISURLOperation
+- (void)_handleReceivedResponse:(id)r {
+    NSMutableDictionary *h = objc_getAssociatedObject(self, &kAIFStoreHTTP);
+    if (h && [r respondsToSelector:@selector(statusCode)]) {
+        NSHTTPURLResponse *hr = r;
+        NSString *ra = nil;
+        NSDictionary *hd = [hr allHeaderFields];
+        for (NSString *k in hd) if ([k caseInsensitiveCompare:@"Retry-After"] == NSOrderedSame) ra = [hd[k] description];
+        h[@"status"] = @(hr.statusCode);
+        h[@"retry"] = @([ra integerValue]);
+        AIFLog(@"store: answer http %ld from %@, retry-after %@", (long)hr.statusCode, hr.URL.host, ra ?: @"-");
+    }
+    %orig;
+}
+%end
 
 // iOS 6's AuthenticateAttemptOperation has two paths (found in itunesstored):
 //   _sendAuthenticateRequest: -> _shouldUseHeadlessRequest ?
@@ -748,8 +803,11 @@ static BOOL aifEndsWithCode(NSString *pw) {
 // handling cookies, account and dialogs exactly as on the successful 8.12. sign-in. one retry only,
 // never without a code from the user: a wrong password is not sent a second time.
 - (BOOL)_sendAuthenticateRequest:(NSError **)error {
-    objc_setAssociatedObject(self, &kAIFStoreResp, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    BOOL ok = %orig;
+    BOOL (^send)(NSError **) = ^BOOL(NSError **error) {
+        BOOL sent = %orig;
+        return sent;
+    };
+    BOOL ok = aifStoreSend(self, error, send);
     NSError *e = error ? *error : nil;
     AIFLog(@"store: send authenticate -> %d, error %@ %ld %@", ok, e.domain, (long)e.code,
         e.userInfo[NSLocalizedDescriptionKey] ?: @"");
@@ -783,10 +841,8 @@ static BOOL aifEndsWithCode(NSString *pw) {
         return ok;
     }
     [sr setPassword:[pw stringByAppendingString:code]];
-    if (error) *error = nil;
-    objc_setAssociatedObject(self, &kAIFStoreResp, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     AIFLog(@"store 2fa: sending again with the code");
-    ok = %orig;
+    ok = aifStoreSend(self, error, send);
     e = error ? *error : nil;
     AIFLog(@"store 2fa: second send -> %d, error %@ %ld", ok, e.domain, (long)e.code);
     if (!ok) [sr setPassword:typed];
@@ -855,7 +911,10 @@ static NSString *aifSapSign(NSData *body) {
     NSMutableURLRequest *m = req;
     NSString *sig = [m valueForHTTPHeaderField:@"X-Apple-ActionSignature"];
     BOOL nativeFast = [m.URL.path rangeOfString:@"native/fast"].location != NSNotFound;
-    if (nativeFast) objc_setAssociatedObject(op, &kAIFNativeOp, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (nativeFast) {
+        objc_setAssociatedObject(op, &kAIFNativeOp, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(op, &kAIFStoreHTTP, objc_getAssociatedObject(self, &kAIFStoreHTTP), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     // iOS 6.0 built a multipart/form-data body: send the same parameters as the 6.1 plist body instead,
     // before signing (the signature is over the exact body)
     if (g_store60 && nativeFast && !sig.length && active(@"store") && [g_prefsBool(@"storeNativeAuth", @YES) boolValue]) {
