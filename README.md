@@ -108,6 +108,10 @@ The code is here to read and check; building and sharing your own version needs 
   only when it is missing, backs up the activation files and deactivates through lockdownd.
 - For the App Store the sign-in goes to Apple's current endpoint and the device signs the request itself with its own FairPlay. The store settings file is only accepted without a valid certificate when it came from apple.com over verified HTTPS.
 
+## AI disclosure
+
+AppleIDFix Classic was written mostly with Claude Code, under my direction and tested on my own devices.
+
 ## License
 
 Copyright (c) 2026 aronsz26 / Classic Project. All rights reserved.
