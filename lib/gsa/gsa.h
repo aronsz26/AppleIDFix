@@ -43,6 +43,8 @@ void gsa_session_set_base(gsa_session *s, const char *base); // default https://
 void gsa_session_set_trace(gsa_session *s, gsa_trace_fn fn, void *ctx);
 // default: akd UA, or AuthKitWin UA when the anisette client info is a windows one
 void gsa_session_set_user_agent(gsa_session *s, const char *ua);
+// which app signs in, and the serial number: "" leaves it out, "-" takes the one from the anisette service
+void gsa_session_set_client(gsa_session *s, const char *name, const char *bundle, const char *serial);
 void gsa_session_set_app_info(gsa_session *s, const char *app_info); // X-Apple-App-Info for 2fa
 
 // 0 if the client info would get dropped by apple (xcode) or is missing

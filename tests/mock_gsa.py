@@ -168,6 +168,11 @@ class H(BaseHTTPRequestHandler):
             assert req['Header']['Version'] == '1.0.1'
             r = req['Request']
             need_anisette(r['cpd'], r['o'])
+            # like apple since end of 2026
+            if not (self.headers.get('X-Apple-Client-App-Name') and self.headers.get('X-Apple-I-Client-Bundle-Id') and r['cpd'].get('capp')
+                    and r['cpd'].get('X-Apple-I-SRL-NO', 'x').strip('0')):
+                log('no app name or serial number 0')
+                return self.plist({'Response': {'Status': self.status(-20970, 'Your account information was entered incorrectly.')}})
             if r['o'] == 'init':
                 return self.init(r)
             if r['o'] == 'complete':

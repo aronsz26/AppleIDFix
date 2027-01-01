@@ -83,6 +83,22 @@ int main(void) {
         check("daemon: one alert for 20 tries", n == 1, @[@(n)]);
         try(@"f@x.at", @"q", GSA_ERR_SERVER, -22406);
         g_now += 10; a = try(@"f@x.at", @"q", 0, 0); check("daemon: new password, new alert", one(a, @"Please Wait"), a);
+        // no answer from apple: a daemon waits ten seconds, without a word
+        int l = g_logins;
+        a = try(@"g@x.at", @"p", GSA_ERR_HTTP, 0); g_now += 2; a = try(@"g@x.at", @"p", GSA_ERR_HTTP, 0);
+        check("daemon: no answer, not again at once", g_logins == l + 1 && a.count == 0, a);
+        g_now += 9; try(@"g@x.at", @"p", GSA_ERR_HTTP, 0); check("ten seconds later", g_logins == l + 2, nil);
+        g_now += 2; try(@"g@x.at", @"r", GSA_ERR_HTTP, 0); check("another password goes at once", g_logins == l + 3, nil);
+        g_now += 2; try(@"f@x.at", @"q", 0, 0); g_now += 20;
+        [NSProcessInfo processInfo].processName = @"Preferences";
+        try(@"h@x.at", @"p", GSA_ERR_HTTP, 0); g_now += 1; try(@"h@x.at", @"p", GSA_ERR_HTTP, 0);
+        check("in an app somebody tapped: goes", g_logins == l + 5, nil);
+        g_now += 20; a = try(@"k@x.at", @"p", GSA_ERR_ANISETTE, 0); check("service away: says so", one(a, @"sign-in service didn't answer"), a);
+        a = try(@"k@x.at", @"p2", GSA_ERR_PROTO, -1); check("apple busy: says so", one(a, @"Apple's sign-in server"), a);
+        // many at once: one login
+        l = g_logins; g_ret = GSA_ERR_SERVER; g_ec = -22406;
+        dispatch_apply(12, dispatch_get_global_queue(0, 0), ^(size_t i) { AIFPetForTimeout(@"i@x.at", @"p", 5); });
+        check("twelve callers at once, one login", g_logins == l + 1, @[@(g_logins - l)]);
         printf("%d/%d alert checks ok\n", checks - fails, checks);
     }
     return fails ? 1 : 0;

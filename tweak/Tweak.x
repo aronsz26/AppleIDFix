@@ -11,6 +11,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import "RootG2.h"
 #import "AIFCore.h"
+#import "AIFIDS7.h"
 void AIFInstallFindMy(BOOL daemon, BOOL friends);
 void AIFFindMySetAccount(id acc);
 
@@ -237,7 +238,7 @@ static BOOL aifIsDsid(NSString *u) {
 static NSString *g_dlUser, *g_dlPw;  // only between the request and its answer
 static NSObject *dlLock(void) { static NSObject *l; static dispatch_once_t o; dispatch_once(&o, ^{ l = [NSObject new]; }); return l; }
 
-static NSDictionary *aifICloudLoginOnce(NSString *user, NSString *pw, BOOL win) {
+static NSDictionary *aifICloudLoginOnce(NSString *user, NSString *pw, BOOL win, long *code) {
     NSMutableURLRequest *m;
     @synchronized(dlLock()) {
         g_winAuth = win;
@@ -249,7 +250,8 @@ static NSDictionary *aifICloudLoginOnce(NSString *user, NSString *pw, BOOL win) 
     NSHTTPURLResponse *r = nil;
     NSData *d = [NSClassFromString(@"NSURLConnection") sendSynchronousRequest:m returningResponse:&r error:NULL];
     id p = d.length ? [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL] : nil;
-    AIFLog(@"icloud token: authenticate (%s) -> %ld", win ? "windows" : "iphone", (long)([r respondsToSelector:@selector(statusCode)] ? r.statusCode : -1));
+    *code = [r respondsToSelector:@selector(statusCode)] ? r.statusCode : -1;
+    AIFLog(@"icloud token: authenticate (%s) -> %ld", win ? "windows" : "iphone", *code);
     if (![p isKindOfClass:[NSDictionary class]]) return nil;
     NSDictionary *t = p[@"tokens"];
     if ([t isKindOfClass:[NSDictionary class]] && [t[@"mmeAuthToken"] isKindOfClass:[NSString class]] && [t[@"mmeAuthToken"] length]) return p;
@@ -261,7 +263,11 @@ static NSDictionary *aifICloudLogin(NSString *user, NSString *pw) {
     // never a second gsa login for this, only with the pet that's already there
     if (!objc_getClass("AAAuthenticateRequest") || !AIFHasPet(user, pw)) return nil;
     // as the iphone, so the token fits find my and the icloud settings. the windows one is only better than nothing
-    return aifICloudLoginOnce(user, pw, NO) ?: aifICloudLoginOnce(user, pw, YES);
+    long code = -1;
+    NSDictionary *d = aifICloudLoginOnce(user, pw, NO, &code);
+    // no answer, busy or too many: asking once more right away doesn't help
+    if (d || code <= 0 || code == 429 || code == 503) return d;
+    return aifICloudLoginOnce(user, pw, YES, &code);
 }
 
 static NSData *aifAddICloudToken(NSData *data) {
@@ -275,7 +281,7 @@ static NSData *aifAddICloudToken(NSData *data) {
     NSDictionary *mm = del[@"com.apple.mobileme"];
     if (![mm isKindOfClass:[NSDictionary class]]) return data;  // not asked for
     id sd = mm[@"service-data"], t = [sd isKindOfClass:[NSDictionary class]] ? sd[@"tokens"] : nil;
-    if ([t isKindOfClass:[NSDictionary class]] && [t[@"mmeAuthToken"] length]) return data;
+    if ([t isKindOfClass:[NSDictionary class]] && [t[@"mmeAuthToken"] isKindOfClass:[NSString class]] && [t[@"mmeAuthToken"] length]) return data;
 
     NSDictionary *a = aifICloudLogin(user, pw);
     NSDictionary *tokens = a[@"tokens"], *info = a[@"appleAccountInfo"];
@@ -538,8 +544,25 @@ static NSString *aifNumbersOnly(id info) {
 %end
 
 %hook FTRegistrationMessage
+// each registration names one capability: iMessage "Messenger", FaceTime "Invitation". maybe apple now takes the last
+// registration of a device for the whole list, then FaceTime would push iMessage out. pref idsBothCaps (test, default
+// off) names both every time. versions as in iOS 6.1: Messenger 1, Invitation 21
+- (void)setCapabilities:(NSArray *)caps {
+    if ([g_prefsBool(@"idsBothCaps", @NO) boolValue] && [caps isKindOfClass:[NSArray class]] && caps.count == 1 && [caps[0] isKindOfClass:[NSDictionary class]]) {
+        BOOL msg = [caps[0][@"name"] isEqual:@"Messenger"];
+        if (msg || [caps[0][@"name"] isEqual:@"Invitation"]) {
+            NSMutableDictionary *o = [caps[0] mutableCopy];
+            o[@"name"] = msg ? @"Invitation" : @"Messenger";
+            o[@"version"] = msg ? @21 : @1;
+            caps = @[caps[0], o];
+        }
+    }
+    AIFLog(@"ids: register capabilities %@", [[caps description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
+    %orig(caps);
+}
 - (void)handleResponseDictionary:(id)d {
     AIFLog(@"ids: %s answer %@", object_getClassName(self), aifNumbersOnly(d));
+    if ([d isKindOfClass:[NSDictionary class]] && [d[@"status"] respondsToSelector:@selector(intValue)]) AIFIDSAnswered(self, [d[@"status"] intValue]);
     // apple's own text for a refused registration (5090 and friends), mail addresses cut out
     id msg = [d isKindOfClass:[NSDictionary class]] ? d[@"message"] : nil;
     if ([msg isKindOfClass:[NSString class]] && [msg length]) {
@@ -548,6 +571,16 @@ static NSString *aifNumbersOnly(id info) {
         if (t.length > 200) t = [t substringToIndex:200];
         AIFLog(@"ids: apple says \"%@\"", t);
     }
+    %orig;
+}
+%end
+
+// does apple know the person we want to write to or call? only counts, no addresses
+%hook FTiMessageIDQuery
+- (void)handleResponseDictionary:(id)d {
+    id i = [d isKindOfClass:[NSDictionary class]] ? d[@"identities"] : nil;
+    AIFLog(@"ids: lookup answer status %@, %lu identities", [d isKindOfClass:[NSDictionary class]] ? d[@"status"] : nil,
+        (unsigned long)([i isKindOfClass:[NSArray class]] ? [i count] : 0));
     %orig;
 }
 %end
@@ -561,6 +594,36 @@ static NSString *aifNumbersOnly(id info) {
 %end
 
 %end
+
+// test helper, only with pref idsBothCaps: register imessage again the way iOS does when apple asks for it by push
+// (no sign-out). aif-roots notify com.aronsz26.appleidfix/idsrefresh
+@interface IMDAccountController : NSObject
++ (id)sharedInstance;
+- (NSArray *)activeSessions;
+@end
+@interface IMDAppleServiceSession : NSObject
+- (id)account;
+- (id)service;
+- (void)_reregister;
+@end
+
+static void idsRefreshNotify(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef i) {
+    if (![g_prefsBool(@"idsBothCaps", @NO) boolValue]) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        int done = 0;
+        for (id ses in [[objc_getClass("IMDAccountController") sharedInstance] activeSessions]) {
+            if (![ses isKindOfClass:objc_getClass("IMDAppleServiceSession")] || ![ses respondsToSelector:@selector(_reregister)]) continue;
+            id acc = [ses respondsToSelector:@selector(account)] ? [ses account] : nil;
+            id svc = [ses respondsToSelector:@selector(service)] ? [ses service] : nil;
+            NSString *login = [acc respondsToSelector:@selector(loginID)] ? [acc performSelector:@selector(loginID)] : nil;
+            NSString *name = [svc respondsToSelector:@selector(internalName)] ? [svc performSelector:@selector(internalName)] : [svc description];
+            BOOL mail = [login rangeOfString:@"@"].length > 0, im = [name rangeOfString:@"iMessage"].length > 0;
+            AIFLog(@"ids: session %@, apple id %d%@", name, mail, mail && im ? @" -> register again" : @"");
+            if (mail && im && !done++) [ses _reregister];
+        }
+        AIFLog(@"ids: refresh, %d session(s)", done);
+    });
+}
 
 // --- Game Center (gamed) ---
 %group GK
@@ -1580,10 +1643,17 @@ static BOOL g_msgsSetupShown;
 
 static BOOL aifNoSIM(void) {
     CFStringRef (*status)(void) = (CFStringRef (*)(void))dlsym(RTLD_DEFAULT, "CTSIMSupportGetSIMStatus");
-    CFStringRef *notIn = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCTSIMSupportSIMStatusNotInserted");
-    if (!status || !notIn || !*notIn) return NO;
-    CFStringRef st = status();
-    return st && CFEqual(st, *notIn);
+    CFStringRef st = status ? status() : NULL;
+    if (!st) return NO;
+    // a SIM this phone is locked against never gets a number either (AIF-QFGRPS). PIN and "not ready" are different, those can still work
+    static const char *none[] = {"NotInserted", "OperatorLocked", "OperatorSubsetLocked", "ServiceProviderLocked", "NetworkLocked", "CorporateLocked", "Blacklisted", "MemoryFailure"};
+    for (size_t i = 0; i < sizeof none / sizeof *none; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "kCTSIMSupportSIMStatus%s", none[i]);
+        CFStringRef *k = (CFStringRef *)dlsym(RTLD_DEFAULT, n);
+        if (k && *k && CFEqual(st, *k)) return YES;
+    }
+    return NO;
 }
 
 // sign out (CNFRegController signoutAccount: = _signOutAccount:delete:NO) leaves the imessage account behind,
@@ -1601,6 +1671,14 @@ static BOOL aifNoSIM(void) {
 
 @interface CKSettingsMessagesController : NSObject
 - (void)_showMadridSetupIfNecessary:(BOOL)a;
+- (CNFRegController *)regController;
+- (BOOL)_isMadridSwitchOn;
+- (void)reloadSpecifiers;
+@end
+@interface NSObject (AIFAccount)
+- (BOOL)isActive;
+- (NSString *)login;
+- (void)activateAccounts;
 @end
 
 static BOOL aifMsgsNoSIMFix(void) {
@@ -1618,6 +1696,22 @@ static void aifDropSignedOutIMessage(void) {
     for (id a in accs) if (![rc _accountIsSignedOut:a]) return;
     AIFLog(@"messages: no sim, deleting %lu signed-out account(s)", (unsigned long)[accs count]);
     for (id a in [accs copy]) [rc _signOutAccount:a delete:YES];
+}
+
+// off and on again within a few seconds: iOS is still switching the account off when it gets switched on, and it ends up off.
+// then there's no sign-in button (there is an account) and no account either (it isn't active). so look again a bit later
+static void aifWakeAccounts(CKSettingsMessagesController *c) {
+    if (![c respondsToSelector:@selector(regController)] || ![c respondsToSelector:@selector(_isMadridSwitchOn)] || ![c _isMadridSwitchOn]) return;
+    CNFRegController *rc = [c regController];
+    if (![rc respondsToSelector:@selector(accounts)] || ![rc respondsToSelector:@selector(activateAccounts)] || ![rc respondsToSelector:@selector(_accountIsSignedOut:)]) return;
+    for (id a in [rc accounts]) {
+        if (![a respondsToSelector:@selector(isActive)] || ![a respondsToSelector:@selector(login)]) continue;
+        if ([[a login] rangeOfString:@"@"].location == NSNotFound || [a isActive] || [rc _accountIsSignedOut:a]) continue;
+        AIFLog(@"messages: the account is still off, switching it on again");
+        [rc activateAccounts];
+        if ([c respondsToSelector:@selector(reloadSpecifiers)]) [c reloadSpecifiers];
+        return;
+    }
 }
 
 %group MsgSettings
@@ -1646,6 +1740,10 @@ static void aifDropSignedOutIMessage(void) {
         AIFLog(@"messages: no sim, sign-in not shown, opening it");
         [self _showMadridSetupIfNecessary:NO];
     }
+    if (g_msgsNoSIM) {
+        __weak CKSettingsMessagesController *c = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (c) aifWakeAccounts(c); });
+    }
     g_msgsNoSIM = NO;
 }
 - (BOOL)_isSMSDevice {
@@ -1670,9 +1768,9 @@ static void aifDropSignedOutIMessage(void) {
 - (NSString *)text;
 @end
 
-// facetime isn't supported yet. registering it pushed imessage out on the iPhone 5 and left that apple id at
+// facetime only with the beta switch. registering it the old way pushed imessage out on the iPhone 5 and left that apple id at
 // 5092 for imessage. so the facetime switch in settings stays off while ids is active. pref blockFaceTime,
-// default on. the plain setter calls the animated one.
+// default on, off with the new way (idsModern), that one signs both in together. the plain setter calls the animated one.
 @interface CNFRegSettingsController : NSObject
 - (void)reloadSpecifierID:(NSString *)i;
 @end
@@ -1681,19 +1779,48 @@ static void aifDropSignedOutIMessage(void) {
 @end
 
 static BOOL aifKeepFaceTimeOff(void) {
-    return active(@"ids") && [g_prefsBool(@"blockFaceTime", @YES) boolValue];
+    return active(@"ids") && [g_prefsBool(@"blockFaceTime", @(![g_prefsBool(@"idsModern", @NO) boolValue])) boolValue];
+}
+
+static BOOL g_idsIn, g_callDaemon;
+// imagent: facetime may be used here, so the call fixes may load
+static void aifCheckFaceTime(void) {
+#ifndef AIF_NOFT
+    if (active(@"ids") && !aifKeepFaceTimeOff()) AIFAllowFaceTime();
+#endif
 }
 
 static void aifFaceTimeAlert(void) {
     Class AV = NSClassFromString(@"UIAlertView");
     id<AIFAlertish> a = [[AV alloc] initWithTitle:@"FaceTime"
-                                         message:@"AppleIDFix Classic doesn't support FaceTime yet. Turning it on can stop "
-                                                 @"iMessage for your Apple ID, so it stays off for now."
+                                         message:@"FaceTime is a beta in AppleIDFix Classic. You can turn it on in Settings > "
+                                                 @"AppleIDFix Classic. Please read the note there first."
                                         delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
     [a show];
 }
 
 %group FTSettings
+// signing in again with an account that is still there from a try that failed: it still has the placeholder iOS uses for the
+// phone number. so iOS takes the sign-in for complete right away, leaves out the page with the addresses and never
+// registers. it looks signed in, but nothing works (3GS, 1.1.2027). the first time, the placeholder only gets there with
+// Next on that page, and from then on iOS needs it (without it, it would try to verify it like an address). so it
+// doesn't count between Sign In and Next. only without a SIM, with one iOS may really be waiting for the number
+static time_t g_pickUntil;  // runs out, nobody tells us when the sign-in is cancelled
+%hook IMAccount
+- (BOOL)CNFRegRegisteringLocalPhoneNumberSentinelAlias {
+    BOOL r = %orig;
+    if (!r || time(NULL) > g_pickUntil || !aifNoSIM()) return r;
+    AIFLog(@"reg: left over placeholder, showing the addresses");
+    return NO;
+}
+%end
+%hook CNFRegEmailController
+- (void)nextTapped {
+    g_pickUntil = 0;
+    %orig;
+}
+%end
+
 %hook CNFRegSettingsController
 - (void)setFaceTimeEnabled:(id)v specifier:(id)spec animated:(BOOL)anim {
     if (![v respondsToSelector:@selector(boolValue)] || ![v boolValue] || !aifKeepFaceTimeOff()) {
@@ -1718,6 +1845,7 @@ static void aifFaceTimeAlert(void) {
         aifFaceTimeAlert();
         return;
     }
+    g_pickUntil = active(@"ids") ? time(NULL) + 600 : 0;
     %orig;
 }
 %end
@@ -1860,7 +1988,15 @@ static void tryInit(void) {
 #endif
     static BOOL aa, ids, gk, st;
     if (!aa && objc_getClass("AARequest")) { aa = YES; %init(AA); AIFLog(@"hooked AppleAccount"); }
-    if (!ids && objc_getClass("IMDAppleIDRegistrationCenter") && objc_getClass("FTProfileAuthenticationMessage")) { ids = YES; %init(IDS); AIFLog(@"hooked IDS"); }
+    if (!ids && objc_getClass("IMDAppleIDRegistrationCenter") && objc_getClass("FTProfileAuthenticationMessage")) {
+        ids = YES; %init(IDS); AIFLog(@"hooked IDS");
+        if (active(@"ids")) AIFInstallIDSGuard(![g_prefsBool(@"idsNoPause", @NO) boolValue]);
+        AIFInstallIDS7(active(@"ids") && [g_prefsBool(@"idsModern", @NO) boolValue]);
+        g_idsIn = YES;
+        aifCheckFaceTime();
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, idsRefreshNotify,
+                                        CFSTR("com.aronsz26.appleidfix/idsrefresh"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
     if (!gk && objc_getClass("GKClientProxy")) { gk = YES; %init(GK); AIFLog(@"hooked gamed"); }
     static BOOL ms;
     if (!ms && objc_getClass("CKSettingsMessagesController")) { ms = YES; %init(MsgSettings); AIFLog(@"hooked messages settings"); }
@@ -1948,7 +2084,16 @@ static void sbAsk(CFNotificationCenterRef c, void *o, CFStringRef n, const void 
 
 static void prefsChanged(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef ui) {
     AIFLoadPrefs();
+    if (g_idsIn) dispatch_async(dispatch_get_main_queue(), ^{
+        AIFInstallIDS7(active(@"ids") && [g_prefsBool(@"idsModern", @NO) boolValue]);
+        aifCheckFaceTime();
+    });
 }
+#ifndef AIF_NOFT
+static void faceTimeAllowed(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef ui) {
+    if (g_callDaemon) AIFInstallFaceTime();
+}
+#endif
 
 %ctor {
     @autoreleasepool {
@@ -1977,6 +2122,16 @@ static void prefsChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
             AIFLog(@"loaded in %@ (find my)", proc);
             return;
         }
+#ifndef AIF_NOFT
+        if ([proc isEqualToString:@"imavagent"] || [proc isEqualToString:@"mediaserverd"]) {
+            // imavagent runs the facetime call (it links AVConference), started for each call. nothing else from us
+            g_callDaemon = active(@"ids") && [g_prefsBool(@"faceTimeCertFix", @YES) boolValue];
+            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, faceTimeAllowed, CFSTR(AIF_FT_NOTE), NULL,
+                                            CFNotificationSuspensionBehaviorDeliverImmediately);
+            if (g_callDaemon) AIFInstallFaceTime();
+            return;
+        }
+#endif
         if ([proc isEqualToString:@"aosnotifyd"]) {
             AIFInstallFindMy(YES, NO);
             if (objc_getClass("AOSFindBaseAccount") && [g_prefsBool(@"findMyRegFix", @YES) boolValue]) { %init(FMIPReg); AIFLog(@"hooked find my device account"); }

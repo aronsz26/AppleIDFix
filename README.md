@@ -17,7 +17,8 @@ iOS 6 sends your plain password to Apple, which Apple no longer accepts from old
 ### iMessage on iPhones without a SIM
 iOS 6 only offers the Apple ID sign-in for iMessage on devices without phone service. On an iPhone without a SIM card
 the switch just flipped back. AppleIDFix Classic offers the Apple ID sign-in there. Signing out removes the iMessage
-account on these iPhones, so turning iMessage on again offers the sign-in again.
+account on these iPhones, so turning iMessage on again offers the sign-in again. A SIM card the iPhone is locked
+against counts as no SIM.
 
 ### Apple Push repair
 iMessage needs Apple Push, and Apple Push needs the device's activation key. Devices that were restored with old
@@ -26,10 +27,14 @@ Apple Push state, and if it is broken a button saves the activation files and de
 activates it again by itself within a few seconds and gets a new key. Before deactivating, the button checks that
 Apple's activation service isn't reported down.
 
-### FaceTime switch
-FaceTime isn't supported yet, and turning it on can stop iMessage for the same Apple ID. While iMessage runs through
-AppleIDFix Classic the FaceTime switch stays off, and on devices without phone service the FaceTime sign-in page
-doesn't sign in.
+### FaceTime (beta)
+iMessage and FaceTime with the same Apple ID, off by default. Both are registered in one request, like iOS 7 does, and
+the call setup is fixed so current iPhones can connect. Turn it on in Settings › AppleIDFix Classic › FaceTime, then
+sign in to FaceTime with the Apple ID you use for iMessage. While the switch is off, FaceTime stays off, because the old
+way can stop iMessage for the same Apple ID.
+
+Apple can block an Apple ID for iMessage, and the blocked ones we know of never came back. Use one you've had for a
+while, but not one you can't afford to lose iMessage on.
 
 ### Certificates
 Adds the root certificates iOS 6 is missing for today's Apple servers. They are removed again when the package is removed.
@@ -44,6 +49,7 @@ Settings › AppleIDFix Classic:
 - **Status**: whether the sign-in service is running and whether Apple reports a problem with its own services
   (from status.classicproject.app)
 - **Services**: iCloud, iMessage, Game Center, App Store, each on its own
+- **FaceTime** (beta, off): see above. Not shown on devices without FaceTime, like the iPhone 3GS
 - **Send Report to Developer**: sends the log, recent crash reports of the sign-in services, the iPhone model and iOS
   version, installed packages and which services are signed in to report.classicproject.app, and shows a report
   number. Apple IDs are masked; passwords, codes, tokens, phone numbers and device IDs are removed before sending
@@ -56,7 +62,7 @@ iOS 6.1.4. Needs Cydia Substrate and PreferenceLoader.
 ## Installation
 
 Add the Classic Project Cydia source `http://cydia.classicproject.app/` and install AppleIDFix Classic.
-The current version is 1.0 beta 2.
+The current version is 1.0 beta 4.
 
 **Update from beta 1 before you sign in.** Some accounts got locked after signing in with the first beta. It could send a
 wrong password to Apple in the background when iCloud kept asking for the password. That is fixed, but we can't rule out
@@ -64,7 +70,7 @@ other reasons. Use a second Apple account, not your main one. Beta 1 can't sign 
 
 ## Known limitations
 
-- FaceTime doesn't work yet (the switch stays off, see above).
+- FaceTime is a beta, tested on an iPhone 4S (6.1.3) and an iPhone 5 (6.1.4) only.
 - When Apple's own servers are down, AppleIDFix Classic can't help. Apple's System Status page shows it.
 - Settings may keep showing "Waiting for activation…" under iMessage while iMessage works.
 - Verification codes by text message are built in but not confirmed on a real account yet.
@@ -96,6 +102,8 @@ The code is here to read and check; building and sharing your own version needs 
 - `lib/gsa` is a small GrandSlam client in C (SRP-6a, two-factor, tokens) on top of mbedTLS.
 - Apple wants device data called anisette with every GrandSlam sign-in, which iOS 6 can't make. The tweak gets it from a sign-in service, using a random ID made up for the device and the version of the tweak (old versions are refused). The service never sees the Apple ID, password or codes. Those go from the iPhone straight to Apple.
 - The tweak hooks the places where iOS 6 is about to send the password (accountsd and Settings, `loginDelegates` on setup.icloud.com, imagent, gamed), signs in with GrandSlam and puts the token in.
+- iMessage and FaceTime: iOS 6 registers each on its own, and with one Apple ID for both Apple then finds nobody for
+  iMessage. With the FaceTime switch on, the tweak translates the messages to what iOS 7 sends, one request for both.
 - Apple Push: a small helper (`aif-push`) asks lockdownd for the activation identity the same way apsd does and,
   only when it is missing, backs up the activation files and deactivates through lockdownd.
 - For the App Store the sign-in goes to Apple's current endpoint and the device signs the request itself with its own FairPlay. The store settings file is only accepted without a valid certificate when it came from apple.com over verified HTTPS.

@@ -10,9 +10,10 @@ chown root:wheel /usr/libexec/aif-push && chmod 4755 /usr/libexec/aif-push
 # find my iphone / friends installed outside the app store (/Applications) keep core data in /var/mobile/Documents,
 # which a restored device may not have: the app then crashes right at launch
 [ -d /var/mobile/Documents ] || { mkdir -p /var/mobile/Documents && chown mobile:mobile /var/mobile/Documents && chmod 755 /var/mobile/Documents; } || true
+rm -f /var/mobile/Library/Caches/com.apple.VideoConference/aif-starts
 # daemons that were already running don't have the tweak yet. they come back on demand
 # (launchctl fails after a tethered boot, so kill -9)
-for p in itunesstored accountsd imagent gamed apsd aosnotifyd Preferences AppStore MobileStore FindMyiPhone FindMyFriends "Game Center~iphone" "Game Center~ipad" GameCenterUIService; do
+for p in itunesstored accountsd imagent gamed apsd aosnotifyd mediaserverd imavagent Preferences AppStore MobileStore FindMyiPhone FindMyFriends "Game Center~iphone" "Game Center~ipad" GameCenterUIService; do
   killall -9 "$p" 2>/dev/null || true
 done
 # springboard shows the code window for gamed: ask cydia for a respring

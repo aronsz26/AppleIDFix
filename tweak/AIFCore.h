@@ -5,7 +5,7 @@
 #define AIF_DOMAIN "com.aronsz26.appleidfix"
 // public per-device anisette service (the only one; debug builds can override it with the anisetteURL pref)
 // sent to our service. it refuses versions below its AIF_MIN_CLIENT (426), raise this with every release
-#define AIF_CLIENT 10
+#define AIF_CLIENT 11
 #define AIF_DEFAULT_ANISETTE @"https://anisette.classicproject.app/"
 
 #ifdef __cplusplus
@@ -36,6 +36,8 @@ BOOL AIFHasPet(NSString *user, NSString *password);  // a fresh one is there, no
 
 // alert with OK/Cancel (and a code field), blocks up to 180 s; nil on cancel. not on the main thread
 NSString *AIFAskUser(NSString *title, NSString *msg, BOOL field);
+// only an OK button, doesn't wait
+void AIFTell(NSString *title, NSString *msg);
 
 // report for the developer: https post of a gzipped json body to report.classicproject.app over our own tls
 // (ios 6 can't talk to cloudflare). the prefs bundle finds it with dlsym. 0 = sent, body = server answer
@@ -44,6 +46,11 @@ int AIFPostReport(CFDataRef gz, CFDataRef *answer);
 // AIFGameCenter.m, only in the Game Center app
 void AIFInstallGameCenter(void);
 void AIFHookGameCenterPage(void);
+
+// AIFFaceTime.m, only where calls run (imavagent, mediaserverd)
+void AIFInstallFaceTime(void);  // only when facetime was allowed once
+void AIFAllowFaceTime(void);
+#define AIF_FT_NOTE "com.aronsz26.appleidfix/facetime"  // posted when it was just allowed
 
 // "Basic base64(user:pw)" helpers
 BOOL AIFParseBasic(NSString *auth, NSString **user, NSString **pw);

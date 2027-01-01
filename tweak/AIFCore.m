@@ -29,7 +29,8 @@ extern const CFStringRef kCFUserNotificationTextFieldValuesKey;
 static NSDictionary *g_prefs;
 static NSMutableDictionary *g_cache; // key -> @{pet, exp, adsid}
 static NSMutableDictionary *g_bad;   // key -> @{until, why}: not trying again before that
-enum { BAD_PASSWORD = 1, BAD_SMS, BAD_NEWER_DEVICE };
+static BOOL g_oldVersion;
+enum { BAD_PASSWORD = 1, BAD_SMS, BAD_NEWER_DEVICE, BAD_SHORT };
 #define AIF_BAD_PW_WAIT 900
 // apple locked the account: leave it alone in every process. user hash -> until, no id or password inside
 #define AIF_LOCKED_WAIT 900
@@ -108,9 +109,13 @@ void AIFLog(NSString *fmt, ...) {
     NSLog(@"[AppleIDFix] %@", s);
     // no usb syslog on the test phone, so also append to a file (sandboxed daemons may not get there).
     // capped: past 512 KB the file becomes .old and a new one starts
-    const char *paths[] = {"/var/mobile/Library/Logs/AppleIDFix.log", "/var/mobile/Library/Caches/GameKit/AppleIDFix.log"};
+    const char *paths[] = {"/var/mobile/Library/Logs/AppleIDFix.log", "/var/mobile/Library/Caches/GameKit/AppleIDFix.log",
+#ifndef AIF_NOFT
+                           "/var/mobile/Library/Caches/com.apple.VideoConference/AppleIDFix.log",  // mediaserverd
+#endif
+    };
     FILE *f = NULL;
-    for (int i = 0; i < 2 && !f; i++) {
+    for (size_t i = 0; i < sizeof paths / sizeof *paths && !f; i++) {
         struct stat st;
         if (!stat(paths[i], &st) && st.st_size > 512 * 1024) {
             char old[160];
@@ -166,6 +171,7 @@ NSDictionary *AIFAnisette(void) {
     }
     NSDictionary *an = CFBridgingRelease(gsa_anisette_from_url(&au));
     if (!an) AIFLog(@"anisette: none (service status %d)", au.last_status);
+    g_oldVersion = au.last_status == 426;  // has its own notice
     if (au.last_status == 426) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
@@ -268,6 +274,12 @@ static void tell(NSString *title, NSString *msg) {
     dispatch_async(dispatch_get_global_queue(0, 0), ^{ ask2(title, msg, NO, YES); });
 }
 
+void AIFTell(NSString *title, NSString *msg) { tell(title, msg); }
+
+static BOOL isDaemon(void) {
+    return [@[@"accountsd", @"imagent", @"gamed", @"apsd", @"itunesstored", @"aosnotifyd"] containsObject:[NSProcessInfo processInfo].processName];
+}
+
 // alert about a sign-in that failed or has to wait. in an app somebody just tapped sign in, so show it
 // every time. daemons try again on their own for hours: once per hour and password, or it never stops
 static void tellFailed(NSString *key, NSString *kind, BOOL always, NSString *title, NSString *msg) {
@@ -275,8 +287,7 @@ static void tellFailed(NSString *key, NSString *kind, BOOL always, NSString *tit
     static BOOL open;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ last = [NSMutableDictionary new]; });
-    BOOL daemon = [@[@"accountsd", @"imagent", @"gamed", @"apsd", @"itunesstored", @"aosnotifyd"]
-                   containsObject:[NSProcessInfo processInfo].processName];
+    BOOL daemon = isDaemon();
     NSString *k = [kind stringByAppendingString:key];
     @synchronized(last) {
         double now = CFAbsoluteTimeGetCurrent(), ago = last[k] ? now - [last[k] doubleValue] : -1;
@@ -296,11 +307,27 @@ static NSString *minutes(double left) {
     return m <= 1 ? @"1 minute" : [NSString stringWithFormat:@"%d minutes", m];
 }
 
+// with g_cache locked
+static void dropOld(void) {
+    for (NSString *k in g_bad.allKeys) if ([g_bad[k][@"until"] doubleValue] <= CFAbsoluteTimeGetCurrent()) [g_bad removeObjectForKey:k];
+}
 static void setBad(NSString *key, int why) {
-    @synchronized(g_cache) { g_bad[key] = @{@"until": @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT), @"why": @(why)}; }
+    @synchronized(g_cache) { dropOld(); g_bad[key] = @{@"until": @(CFAbsoluteTimeGetCurrent() + AIF_BAD_PW_WAIT), @"why": @(why)}; }
+}
+
+// canceled, no answer, apple busy: a daemon that asks again right away would send the password (and the code window) again.
+// ten seconds, and nothing to tell. in an app somebody tapped, that goes through
+static void setShort(NSString *key) {
+    if (!isDaemon()) return;
+    @synchronized(g_cache) {
+        double until = CFAbsoluteTimeGetCurrent() + 10;
+        dropOld();
+        if ([g_bad[key][@"until"] doubleValue] < until) g_bad[key] = @{@"until": @(until), @"why": @(BAD_SHORT)};
+    }
 }
 
 static void tellWait(NSString *user, NSString *key, int why, double left) {
+    if (why == BAD_SHORT) return;
     NSString *m = minutes(left), *msg;
     if (why == BAD_SMS)
         msg = [NSString stringWithFormat:@"Apple didn't send a text message to %@. You can try again in %@.", user, m];
@@ -392,7 +419,10 @@ NSString *AIFPetForTimeout(NSString *user, NSString *password, double timeout) {
             g = dispatch_group_create();
             inflight[key] = g;
             dispatch_group_async(g, g_gsaq, ^{
-                petLogin(user, password, key);
+                // the one before us may just have finished, after we looked
+                BOOL again;
+                @synchronized(g_cache) { again = [g_bad[key][@"until"] doubleValue] > CFAbsoluteTimeGetCurrent(); }
+                if (!again && !cachedPet(user, password) && lockedLeft(user) <= 0) petLogin(user, password, key);
                 @synchronized(inflight) { [inflight removeObjectForKey:key]; }
             });
         }
@@ -491,6 +521,13 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
             if (r == GSA_ERR_SERVER && ec == -29004)
                 tellFailed(key, @"-29004", NO, @"Can't Sign In", [NSString stringWithFormat:@"Apple refused the sign-in for %@ (error -29004). This is not about your password.\n\n"
                     @"Try again in a few minutes. If it keeps happening, please send a report in Settings > AppleIDFix Classic.", user]);
+            // nobody answered: ios makes "incorrect password" or nothing at all out of it
+            if (r == GSA_ERR_ANISETTE && !g_oldVersion)
+                tellFailed(key, @"service", NO, @"Can't Sign In", @"The AppleIDFix sign-in service didn't answer. This is not about your password.\n\n"
+                    @"Check your internet connection and try again in a few minutes.");
+            if (r == GSA_ERR_TRANSPORT || r == GSA_ERR_HTTP || r == GSA_ERR_PROTO)
+                tellFailed(key, @"apple", NO, @"Can't Sign In", @"Apple's sign-in server didn't answer properly. Your password may be correct.\n\n"
+                    @"Check your internet connection and try again in a few minutes.");
             // -27952: apple wants a newer device for this account. never works from here, so say it once and slow down
             if (r == GSA_ERR_SERVER && ec == -27952) {
                 setBad(key, BAD_NEWER_DEVICE);
@@ -501,6 +538,7 @@ static void petLogin(NSString *user, NSString *password, NSString *key) {
         }
         gsa_session_free(s);
         }
+        if (!pet) setShort(key);
         if (pet) {
             @synchronized(g_cache) {
                 NSString *adsid = g_cache[user.lowercaseString] ?: @"";

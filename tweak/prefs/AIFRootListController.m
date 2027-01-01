@@ -22,12 +22,14 @@ extern char ***_NSGetEnviron(void);  // crt_externs.h is not in the ios sdk
 - (void)reloadSpecifiers;
 - (void)reloadSpecifierID:(NSString *)i;
 - (PSSpecifier *)specifierForID:(NSString *)i;
+- (void)setPreferenceValue:(id)v specifier:(PSSpecifier *)s;
+- (id)readPreferenceValue:(PSSpecifier *)s;
 @end
 
 @interface AIFRootListController : PSListController <UIAlertViewDelegate>
 @end
 
-enum { kAskRepair = 1, kAskDeactivate, kAskReport };
+enum { kAskRepair = 1, kAskDeactivate, kAskReport, kAskFaceTime };
 
 // runs /usr/libexec/aif-push, returns its exit code (-1 if it didn't run)
 static int aifPush(NSArray *args, NSString **out, NSString **err) {
@@ -197,6 +199,14 @@ static BOOL findMyOn(void) {
     return NO;
 }
 
+// 3GS and the older iPods have no front camera, iOS has no FaceTime there. then the switch isn't shown
+static BOOL hasFaceTime(void) {
+    dlopen("/System/Library/PrivateFrameworks/FTServices.framework/FTServices", RTLD_LAZY);
+    id d = [NSClassFromString(@"FTDeviceSupport") performSelector:@selector(sharedInstance)];
+    SEL s = NSSelectorFromString(@"faceTimeSupported");
+    return [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
+}
+
 static NSString *simState(void) {
     void *ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
     CFStringRef (*f)(void) = ct ? (CFStringRef(*)(void))dlsym(ct, "CTSIMSupportGetSIMStatus") : NULL;
@@ -309,6 +319,8 @@ static NSData *gzipData(NSData *in) {
                 [m removeObject:sp];
             else if ([i isEqualToString:@"pushReconnect"] && ![_push isEqualToString:@"ok"])
                 [m removeObject:sp];
+            else if (([i isEqualToString:@"faceTimeGroup"] || [i isEqualToString:@"faceTime"]) && !hasFaceTime())
+                [m removeObject:sp];
             else if ([i isEqualToString:@"copyrightGroup"]) {
                 NSString *v = nil;
                 dpkgPackages(&v);
@@ -355,6 +367,21 @@ static NSData *gzipData(NSData *in) {
                                       otherButtonTitles:ok, nil];
     a.tag = tag;
     [a show];
+}
+
+- (id)faceTimeOn:(PSSpecifier *)spec {
+    return [self readPreferenceValue:spec] ?: @NO;
+}
+
+- (void)setFaceTime:(id)v specifier:(PSSpecifier *)spec {
+    if (![v boolValue]) {
+        [self setPreferenceValue:@NO specifier:spec];
+        return;
+    }
+    [self ask:@"Turn on FaceTime? (Beta)"
+        message:@"Use an older Apple ID. Apple can block newer ones."
+             ok:@"Turn On"
+            tag:kAskFaceTime];
 }
 
 - (void)reconnectPush:(id)spec {
@@ -437,6 +464,8 @@ static NSData *gzipData(NSData *in) {
     [log appendFormat:@"==== AppleIDFix.log\n%@\n", cur ?: @"(none)"];
     NSString *gk2 = readTail(@"/var/mobile/Library/Caches/GameKit/AppleIDFix.log", 64 * 1024);
     if (gk2.length) [log appendFormat:@"==== GameKit/AppleIDFix.log\n%@\n", gk2];
+    NSString *vc = readTail(@"/var/mobile/Library/Caches/com.apple.VideoConference/AppleIDFix.log", 64 * 1024);
+    if (vc.length) [log appendFormat:@"==== VideoConference/AppleIDFix.log\n%@\n", vc];
     return @{
         @"v" : @1,
         @"app" : @"AppleIDFix Classic",
@@ -503,6 +532,12 @@ static NSData *gzipData(NSData *in) {
 }
 
 - (void)alertView:(UIAlertView *)a clickedButtonAtIndex:(NSInteger)i {
+    if (a.tag == kAskFaceTime) {
+        PSSpecifier *sp = [self specifierForID:@"faceTime"];
+        if (i != a.cancelButtonIndex && sp) [self setPreferenceValue:@YES specifier:sp];
+        [self reloadSpecifierID:@"faceTime"];  // after Cancel the switch has to go back
+        return;
+    }
     if (i == a.cancelButtonIndex) return;
     if (a.tag == kAskReport) {
         [self sendReportWithNote:[a textFieldAtIndex:0].text];

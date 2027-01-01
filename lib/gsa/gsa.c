@@ -17,6 +17,11 @@
 #define UA_MAC "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
 #define UA_WIN "com.apple.AuthKitWin/7.3"
 
+// since end of 2026 apple wants to know which app signs in. without it: -20970 "entered incorrectly", whatever the
+// password is. same app as in our client info (iCloud for Windows)
+#define APP_NAME "iCloud"
+#define APP_BUNDLE "com.apple.iCloud"
+
 struct gsa_session {
     char *user;
     char base[256];
@@ -28,6 +33,7 @@ struct gsa_session {
     void *trctx;
     char ua[128];
     char app_info[128];
+    char app_name[64], app_bundle[96], serial[32];  // serial: "" leaves it out, "-" as the service sent it
     CFDictionaryRef spd;
     char au[64];
     long ec;
@@ -71,9 +77,16 @@ static int cstr(CFTypeRef v, char *out, size_t n) {
 
 gsa_session *gsa_session_create(const char *username) {
     gsa_session *s = calloc(1, sizeof *s);
+    // apple counts with the id in small letters. it also goes into the password proof, so "Name@..." looked like a wrong
+    // password (-22406, 42 of 42 logins). spaces around it come from autocorrect
+    while (isspace((unsigned char)*username)) username++;
     s->user = strdup(username);
+    size_t n = strlen(s->user);
+    while (n && isspace((unsigned char)s->user[n - 1])) s->user[--n] = 0;
+    for (char *c = s->user; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 32;
     strcpy(s->base, "https://gsa.apple.com");
     strcpy(s->app_info, "com.apple.gs.xcode.auth");
+    gsa_session_set_client(s, APP_NAME, APP_BUNDLE, "-");
     s->transport = gsa_http_send;
     return s;
 }
@@ -90,6 +103,11 @@ void gsa_session_set_anisette(gsa_session *s, gsa_anisette_fn fn, void *ctx) { s
 void gsa_session_set_trace(gsa_session *s, gsa_trace_fn fn, void *ctx) { s->trace = fn; s->trctx = ctx; }
 void gsa_session_set_base(gsa_session *s, const char *b) { snprintf(s->base, sizeof s->base, "%s", b); }
 void gsa_session_set_user_agent(gsa_session *s, const char *ua) { snprintf(s->ua, sizeof s->ua, "%s", ua ? ua : ""); }
+void gsa_session_set_client(gsa_session *s, const char *name, const char *bundle, const char *serial) {
+    snprintf(s->app_name, sizeof s->app_name, "%s", name);
+    snprintf(s->app_bundle, sizeof s->app_bundle, "%s", bundle);
+    snprintf(s->serial, sizeof s->serial, "%s", serial);
+}
 void gsa_session_set_app_info(gsa_session *s, const char *ai) { snprintf(s->app_info, sizeof s->app_info, "%s", ai ? ai : ""); }
 
 CFDictionaryRef gsa_spd(gsa_session *s) { return s->spd; }
@@ -140,7 +158,7 @@ static CFDictionaryRef get_anisette(gsa_session *s) {
     return s->anisette ? s->anisette(s->actx) : NULL;
 }
 
-static CFMutableDictionaryRef make_cpd(CFDictionaryRef an) {
+static CFMutableDictionaryRef make_cpd(gsa_session *s, CFDictionaryRef an) {
     CFMutableDictionaryRef c = mdict();
     CFIndex n = CFDictionaryGetCount(an);
     const void **k = malloc(sizeof(void *) * n), **v = malloc(sizeof(void *) * n);
@@ -148,14 +166,17 @@ static CFMutableDictionaryRef make_cpd(CFDictionaryRef an) {
     for (CFIndex i = 0; i < n; i++) {
         // client info goes in the http header, not cpd
         if (CFStringCompare(k[i], CFSTR("X-MMe-Client-Info"), kCFCompareCaseInsensitive) == 0) continue;
+        if (s->serial[0] != '-' && CFStringCompare(k[i], CFSTR("X-Apple-I-SRL-NO"), kCFCompareCaseInsensitive) == 0) continue;
         CFDictionarySetValue(c, k[i], v[i]);
     }
     free(k); free(v);
+    if (s->serial[0] && s->serial[0] != '-') dset_s(c, "X-Apple-I-SRL-NO", s->serial);
     dset(c, "bootstrap", kCFBooleanTrue);
     dset(c, "icscrec", kCFBooleanTrue);
     dset(c, "pbe", kCFBooleanFalse);
     dset(c, "prkgen", kCFBooleanTrue);
     dset_s(c, "svct", "iCloud");
+    if (s->app_name[0]) dset_s(c, "capp", s->app_name);
     CFTypeRef loc = dget(an, "X-Apple-Locale");
     if (loc) dset(c, "loc", loc);
     return c;
@@ -195,6 +216,9 @@ static CFMutableDictionaryRef gs_headers(gsa_session *s, CFDictionaryRef an) {
     dset_s(h, "User-Agent", pick_ua(s, an));
     CFTypeRef ci = an_get_ci(an, "X-MMe-Client-Info");
     if (ci) dset(h, "X-MMe-Client-Info", ci);
+    if (s->app_name[0]) dset_s(h, "X-Apple-Client-App-Name", s->app_name);
+    if (s->app_bundle[0]) dset_s(h, "X-Apple-I-Client-Bundle-Id", s->app_bundle);
+    if (s->serial[0] && s->serial[0] != '-') dset_s(h, "X-Apple-I-SRL-NO", s->serial);
     return h;
 }
 
@@ -356,7 +380,7 @@ int gsa_login(gsa_session *s, const char *password) {
     req = mdict();
     CFDataRef Ad = CFDataCreate(NULL, A, alen);
     dset(req, "A2k", Ad); CFRelease(Ad);
-    CFMutableDictionaryRef cpd = make_cpd(an);
+    CFMutableDictionaryRef cpd = make_cpd(s, an);
     dset(req, "cpd", cpd); CFRelease(cpd);
     dset_s(req, "o", "init");
     CFStringRef ps[2] = {CFSTR("s2k"), CFSTR("s2k_fo")};
@@ -390,7 +414,7 @@ int gsa_login(gsa_session *s, const char *password) {
     dset_s(req, "c", c);
     CFDataRef M1 = CFDataCreate(NULL, srp.M1, srp.hlen);
     dset(req, "M1", M1); CFRelease(M1);
-    cpd = make_cpd(an);
+    cpd = make_cpd(s, an);
     dset(req, "cpd", cpd); CFRelease(cpd);
     dset_s(req, "o", "complete");
     dset_s(req, "u", s->user);
@@ -643,7 +667,7 @@ int gsa_app_token(gsa_session *s, const char *app, CFStringRef *token) {
     dset(req, "c", c);
     CFDataRef ck = gsa_apptoken_checksum(sk, adsid, app);
     dset(req, "checksum", ck); CFRelease(ck);
-    CFMutableDictionaryRef cpd = make_cpd(an);
+    CFMutableDictionaryRef cpd = make_cpd(s, an);
     dset(req, "cpd", cpd); CFRelease(cpd);
     dset_s(req, "o", "apptokens");
     dset(req, "t", idms);
@@ -687,6 +711,9 @@ static CFDictionaryRef an_from_json(CFTypeRef j) {
     for (CFIndex i = 0; i < n; i++) {
         // everything as strings, some servers send numbers
         if (CFGetTypeID(v[i]) == CFStringGetTypeID()) {
+            // serial number 0 (our service, others too): since 1.1.2027 apple answers that with -20970. none at all is fine
+            char z[40];
+            if (CFStringCompare(k[i], CFSTR("X-Apple-I-SRL-NO"), kCFCompareCaseInsensitive) == 0 && !cstr(v[i], z, sizeof z) && !z[strspn(z, "0")]) continue;
             CFDictionarySetValue(out, k[i], v[i]);
         } else if (CFGetTypeID(v[i]) == CFNumberGetTypeID()) {
             long long l;

@@ -57,6 +57,7 @@ run('s2k_fo', ['--mode', 'none', '--proto', 's2k_fo'], ['--mock', 'MOCK', '--yes
 run('ios6 delegates', ['--mode', 'none'], ['--mock', 'MOCK', '--yes', '--ios6-delegates'], 0,
     ['delegate com.apple.madrid: status 0', 'delegate com.apple.facetime: status 0'])
 run('bad server proof', ['--mode', 'none', '--bad-m2'], ['--mock', 'MOCK', '--yes'], 1, ['server proof wrong'])
+run('capital letters and a space in the apple id', ['--mode', 'none'], ['--mock', 'MOCK', '--yes', '--user', ' Test@Example.COM '], 0, ['PET: da'])
 run('unknown user', ['--mode', 'none'], ['--mock', 'MOCK', '--yes', '--user', 'x@example.com'], 1, ['ec -20101'])
 # dry run: anisette from the mock, gsa base stays gsa.apple.com -> must stop before sending
 run('dry run stops before apple', ['--mode', 'none'], ['--anisette', 'MOCK/anisette'], 0,

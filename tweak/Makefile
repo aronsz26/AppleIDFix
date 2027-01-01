@@ -12,8 +12,14 @@ TWEAK_NAME = AppleIDFix
 GSA = ../lib/gsa
 MBED = ../third_party/mbedtls
 
-AppleIDFix_FILES = Tweak.x AIFCore.m AIFDebug.m AIFFindMy.m AIFGameCenter.m $(wildcard $(GSA)/*.c) $(wildcard $(MBED)/library/*.c)
+AppleIDFix_FILES = Tweak.x AIFCore.m AIFDebug.m AIFFindMy.m AIFGameCenter.m AIFIDS7.m $(wildcard $(GSA)/*.c) $(wildcard $(MBED)/library/*.c)
 AppleIDFix_CFLAGS = -fobjc-arc -DGSA_IOS6=1 -DMBEDTLS_USER_CONFIG_FILE='"gsa_mbedtls_user.h"' -I$(GSA) -I$(MBED)/include -I$(MBED)/library -Wno-unused-command-line-argument
+# NOFT=1 (build.sh public): without the call code
+ifeq ($(NOFT),1)
+AppleIDFix_CFLAGS += -DAIF_NOFT=1
+else
+AppleIDFix_FILES += AIFFaceTime.m AIFSipFit.c
+endif
 AIFDebug.m_CFLAGS = -fno-objc-arc
 AppleIDFix_FRAMEWORKS = Foundation CoreFoundation Security
 AppleIDFix_LIBRARIES = z

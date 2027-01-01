@@ -17,7 +17,7 @@
 #include "gsa_crypto.h"
 
 static struct {
-    int live, mock, delegates, ios6_delegates, yes, anisette_only;
+    int live, mock, delegates, ios6_delegates, yes, anisette_only, probe;
     const char *anisette, *user, *base, *setup_base, *code, *ua, *device;
     char mock_anisette[300];
 } o = {
@@ -114,6 +114,7 @@ static int ask_yes(const char *q) {
 
 // called by the library before every request
 static int trace(void *ctx, const char *name, const gsa_http_req *rq) {
+    if (o.probe) return strcmp(name, "init") != 0;  // the password step never goes out
     printf("-- Anfrage \"%s\"\n", name);
     print_req(rq);
     if (gsa_http_is_apple_host(rq->url)) {
@@ -346,6 +347,30 @@ static void do_delegates(gsa_session *s, gsa_anisette_url *au, int ios6) {
     CFRelease(h); CFRelease(bd);
 }
 
+// which client details does apple want? only the first step (apple id + srp number), no password, no push to anybody.
+static int probe(gsa_anisette_url *au) {
+    static const char *v[][4] = {
+        {"kein Name, ohne Seriennummer (3.1-17 mit neuem Dienst)", "", "", ""},
+        {"iCloud, Seriennummer 0 (3.1-35)", "iCloud", "com.apple.iCloud", "0"},
+        {"iCloud, ohne Seriennummer", "iCloud", "com.apple.iCloud", ""},
+        {"eigener Name, Seriennummer 0", "AppleIDFix", "com.aronsz26.appleidfix", "0"},
+        {"eigener Name, ohne Seriennummer", "AppleIDFix", "com.aronsz26.appleidfix", ""},
+    };
+    for (size_t i = 0; i < sizeof v / sizeof *v && (int)i < o.probe; i++) {
+        gsa_session *s = gsa_session_create(o.user);
+        gsa_session_set_base(s, o.base);
+        gsa_session_set_anisette(s, anisette_cb, au);
+        gsa_session_set_trace(s, trace, NULL);
+        gsa_session_set_client(s, v[i][1], v[i][2], v[i][3]);
+        int r = gsa_login(s, "x");
+        if (r == GSA_ERR_STOPPED) printf("%zu. %s: ANGENOMMEN (vor dem Passwort gestoppt)\n", i + 1, v[i][0]);
+        else printf("%zu. %s: %s, ec %ld %s\n", i + 1, v[i][0], gsa_strerror(r), gsa_last_ec(s), gsa_last_em(s));
+        gsa_session_free(s);
+        sleep(4);
+    }
+    return 0;
+}
+
 static void usage(void) {
     printf("login-test [--anisette URL] [--device HEX32] [--anisette-only] [--user EMAIL] [--mock URL] [--live] [--delegates] [--ios6-delegates]\n"
            "           [--code 123456] [--ua STRING] [--yes]\n"
@@ -360,6 +385,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--delegates")) o.delegates = 1;
         else if (!strcmp(a, "--ios6-delegates")) o.ios6_delegates = 1;
         else if (!strcmp(a, "--yes")) o.yes = 1;
+        else if (!strcmp(a, "--probe") && nx) { o.probe = atoi(nx); i++; }  // how many of them
         else if (!strcmp(a, "--anisette") && nx) { o.anisette = nx; i++; }
         else if (!strcmp(a, "--device") && nx) { o.device = nx; i++; }
         else if (!strcmp(a, "--anisette-only")) o.anisette_only = 1;
@@ -386,6 +412,7 @@ int main(int argc, char **argv) {
         // per-device service; with --live the first call may provision (two requests to
         // gsa.apple.com, no apple id involved)
         snprintf(au.device, sizeof au.device, "%s", o.device);
+        au.client = 10;  // AIF_CLIENT, our service turns older ones away
         printf("   Geraete-Kennung: %.6s... (Dienst pro Geraet)\n", o.device);
     }
     show_anisette(&au);
@@ -399,6 +426,7 @@ int main(int argc, char **argv) {
     else user = strdup("nobody@example.invalid");
     if (!user || !*user) return 1;
     o.user = user;
+    if (o.probe) return probe(&au);
 
     gsa_session *s = gsa_session_create(user);
     gsa_session_set_base(s, o.base);
