@@ -181,6 +181,7 @@ static void testGuardModern(void) {
     IMDAppleIDSRegistrationCenter *cen = [IMDAppleIDSRegistrationCenter new];
     IMDAppleRegistration *im = reg(1, @"D:1", @"a@b.c", D("new"), 8), *ft = reg(0, @"D:1", @"a@b.c", nil, 6);
     g_regs = @[im, ft];
+    note(@"good", @"D:1", @((double)time(NULL)));  // imessage works, see testProven
     OK(passed(ctl, @selector(registerInfo:), ft), "new way: same apple id goes through");
     ft.cert = D("new");
     OK(passed(cen, @selector(sendRegistration:), ft), "new certificate: registers");
@@ -369,6 +370,11 @@ static void testFrozen(void) {
     ft.registrationDate = [NSDate dateWithTimeIntervalSinceNow:1];
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
     OK(!g_failed && ft.registrationStatus == 8, "registered again before the refusal is dealt with: stays");
+    AGAIN(m); ft.cert = D("new"); [m messageBody]; ft.registrationDate = [NSDate dateWithTimeIntervalSinceNow:2]; g_failed = 0;
+    [http _processResultData:@{@"status": @0, @"services": @[svc(@"com.apple.ess", 0, @"D:1", 5092, @"mailto:a@b.c", 0, D("x3")), mine]} forMessage:m error:NULL];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
+    OK(!g_failed && ft.registrationStatus == 8, "registered again before the refusal came: stays");
+    answered((id)ft, 5092);
     OK(notes(@"no")[@"D:1 0"] != nil, "refusal written down");
     ft.cert = D("new"); AGAIN(m); [m messageBody];
     [http _processResultData:@{@"status": @0, @"services": @[svc(@"com.apple.ess", 0, @"D:1", 0, @"mailto:a@b.c", 0, D("x4")), mine]} forMessage:m error:NULL];
@@ -468,7 +474,7 @@ static void testNonsense(void) {
     OK(!bad && fine > 0, "nonsense answers: no crash, no false success");
 }
 
-@interface FTiMessageIDQuery : FTIDSMessage <NSCopying> @property (copy) NSString *URI; @end
+@interface FTiMessageIDQuery : FTIDSMessage <NSCopying> @property (copy, getter=uri) NSString *URI; @end  // uri/setURI: like the real one
 @implementation FTiMessageIDQuery
 - (NSDictionary *)additionalMessageHeaders { return @{@"x-push-token": @"t"}; }
 - (id)copyWithZone:(NSZone *)z { FTiMessageIDQuery *c = [[self class] new]; c->_URI = [_URI copy]; return c; }
@@ -528,6 +534,70 @@ static void testLookups(void) {
     im.cert = D("..Messenger.."); OK(!ask(@"mailto:z@b.c"), "old way: nothing added");
     im.cert = D("new"); im.registrationStatus = -1; OK(!ask(@"mailto:z@b.c"), "not registered: nothing added");
     g_regs = @[]; OK(!ask(@"mailto:z@b.c"), "no registration");
+}
+
+// facetime next to imessage: only when imessage has found somebody with this apple id
+static FTiMessageIDQuery *ask(NSString *uri, NSString *from) { g_from = from; FTiMessageIDQuery *q = [FTiMessageIDQuery new]; q.URI = uri; g_from = nil; return q; }
+static void look(NSString *uri, int n) { FTiMessageIDQuery *q = [FTiMessageIDQuery new]; q.URI = uri; NSMutableArray *a = [NSMutableArray array]; while (n-- > 0) [a addObject:@{}]; AIFIDSFound(q, @{@"status": @0, @"identities": a}); }
+static void forget(NSString *p) { note(@"good", p, nil); }
+static void testProven(void) {
+    IMDAppleRegistrationController *ctl = [IMDAppleRegistrationController new]; IMDAppleIDSRegistrationCenter *cen = [IMDAppleIDSRegistrationCenter new];
+    SEL info = @selector(registerInfo:), send = @selector(sendRegistration:); g_coming = nil;
+    IMDAppleRegistration *im = reg(1, @"D:77", @"a@b.c", D("..Messenger.."), 8), *ft = reg(0, @"D:77", @"a@b.c", nil, 6); g_regs = @[im, ft];
+    forget(@"D:77");
+    OK(stopped(ctl, info, ft) && im.registrationStatus == 8 && im.bindings.count, "imessage never found anybody: facetime stops, imessage stays");
+    ft = reg(0, @"D:77", @"a@b.c", D("new"), 7); ft.bindings = nil; g_regs = @[im, ft];
+    OK(stopped(cen, send, ft), "also right before registering");
+    ft.registrationStatus = 7; g_sent = g_failed = 0; [cen _sendRegistration:ft]; OK(!g_sent && g_failed == 31, "also when it waited in the queue");
+    look(@"mailto:x@y.z", 0); ft = reg(0, @"D:77", @"a@b.c", nil, 6); g_regs = @[im, ft]; OK(stopped(ctl, info, ft), "nobody found: still stops");
+    look(@"mailto:A@B.C", 3); OK(stopped(ctl, info, reg(0, @"D:77", @"a@b.c", nil, 6)), "only found ourselves: still stops");
+    look(nil, 3); OK(stopped(ctl, info, reg(0, @"D:77", @"a@b.c", nil, 6)), "lookup without an address says nothing");
+    look(@"mailto:x@y.z", 2); ft = reg(0, @"D:77", @"a@b.c", nil, 6); g_regs = @[im, ft]; OK(passed(ctl, info, ft), "found somebody: facetime may");
+    note(@"good", @"D:77", @((double)time(NULL) - 86401)); OK(stopped(ctl, info, ft), "that was more than a day ago: stops");
+    note(@"good", @"D:77", @((double)time(NULL) + 9999)); ft = reg(0, @"D:77", @"a@b.c", nil, 6); OK(stopped(ctl, info, ft), "clock was changed: stops");
+    look(@"tel:+1555", 1); ft = reg(0, @"D:77", @"a@b.c", nil, 6); g_regs = @[im, ft]; OK(passed(ctl, info, ft), "and the next lookup puts that right");
+    forget(@"D:77"); ft = reg(0, @"D:78", @"d@e.f", nil, 6); g_regs = @[im, ft]; OK(!unproven((id)ft), "another apple id: not our business");
+    ft = reg(0, @"D:77", @"a@b.c", nil, 6); g_regs = @[ft]; OK(passed(ctl, info, ft), "no imessage that could get lost: facetime may");
+    ft = reg(0, @"D:77", @"a@b.c", D("new"), 8); g_regs = @[im, ft]; OK(!unproven((id)ft), "facetime is in already: a refresh isn't stopped");
+    OK(!unproven((id)im), "imessage is never stopped");
+    // a phone number next to the apple id: only counts when we know that the apple id asked
+    IMDAppleRegistration *ph = reg(1, @"P:+1", @"1", D("x"), 8); g_regs = @[ph, im]; look(@"mailto:x@y.z", 2); OK(!notes(@"good")[@"D:77"], "could have been the phone number: doesn't count");
+    FTiMessageIDQuery *q = ask(@"mailto:x@y.z", @"p:+1555"); AIFIDSFound(q, @{@"status": @0, @"identities": @[@{}, @{}]}); OK(!notes(@"good")[@"D:77"], "it was the phone number: doesn't count");
+    q = ask(@"mailto:x@y.z", @"e:a@b.c"); AIFIDSFound(q, @{@"status": @0, @"identities": @[@{}, @{}]}); OK(notes(@"good")[@"D:77"], "it was the apple id: counts");
+    forget(@"D:77"); g_regs = @[im]; q = [FTiMessageIDQuery new]; q.URI = @"mailto:x@y.z";
+    AIFIDSFound(q, @{@"status": @5003, @"identities": @[@{}]}); OK(!notes(@"good")[@"D:77"], "an error with a list: doesn't count");
+    AIFIDSFound(q, (id)@"x"); AIFIDSFound(q, nil); AIFIDSFound(q, @{@"identities": @"x"}); OK(!notes(@"good")[@"D:77"], "nonsense: doesn't count, no crash");
+    IMDAppleRegistration *two = reg(1, @"D:78", @"d@e.f", D("x"), 8); g_regs = @[im, two]; q = ask(@"mailto:x@y.z", nil); AIFIDSFound(q, @{@"status": @0, @"identities": @[@{}]});
+    OK(!notes(@"good")[@"D:77"] && !notes(@"good")[@"D:78"], "two apple ids, asker unknown: nobody gets it");
+    q = ask(@"mailto:x@y.z", @"e:d@e.f"); AIFIDSFound(q, @{@"status": @0, @"identities": @[@{}]});
+    OK(!notes(@"good")[@"D:77"] && notes(@"good")[@"D:78"], "two apple ids: the one that asked");
+    g_regs = @[im]; q = ask(@"mailto:x@y.z", @"e:gone@e.f"); AIFIDSFound(q, @{@"status": @0, @"identities": @[@{}]});
+    OK(!notes(@"good")[@"D:77"], "late answer for an apple id that is gone: doesn't count");
+    dispatch_semaphore_t s = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{ look(@"mailto:x@y.z", 1); dispatch_semaphore_signal(s); }); dispatch_semaphore_wait(s, DISPATCH_TIME_FOREVER);
+    BOOL early = notes(@"good")[@"D:77"] != nil; [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
+    OK(!early && notes(@"good")[@"D:77"], "answer on another thread: looked at on the main one");
+    answered((id)im, 5092); OK(!notes(@"good")[@"D:77"], "a 5092 wipes it"); note(@"no", @"D:77 1", nil);
+    look(@"mailto:x@y.z", 1); OK(passed(ctl, info, im) && notes(@"good")[@"D:77"], "imessage refreshes: still good"); g_coming = nil;
+    IMDAppleRegistration *again = reg(1, @"D:77", @"a@b.c", nil, 6); g_regs = @[again];
+    OK(passed(ctl, info, again) && !notes(@"good")[@"D:77"], "imessage signs in again: has to show it again");
+    ft = reg(0, @"D:77", @"a@b.c", nil, 6); OK(stopped(ctl, info, ft), "both sign in at once: facetime waits for imessage"); g_coming = nil;
+    IMDAppleRegistration *hull = reg(1, @"D:77", @"a@b.c", nil, 8); hull.bindings = @[@{@"uri": @"sentinel"}]; ft = reg(0, @"D:77", @"a@b.c", nil, 6); g_regs = @[hull, ft];
+    OK(passed(ctl, info, ft), "imessage without a real address: nothing to lose");
+    forget(@"D:77"); g_regs = @[im]; im.registrationDate = [NSDate date]; q = ask(@"mailto:x@y.z", nil); im.registrationDate = [NSDate dateWithTimeIntervalSinceNow:5];
+    AIFIDSFound(q, @{@"status": @0, @"identities": @[@{}]}); OK(!notes(@"good")[@"D:77"], "registered again since it asked: a late answer doesn't count");
+    forget(@"D:78"); g_regs = @[im, two]; q = ask(@"mailto:x@y.z", @"e:a@b.c"); g_regs = @[two]; AIFIDSFound(q, @{@"status": @0, @"identities": @[@{}]}); OK(!notes(@"good")[@"D:78"] && !notes(@"good")[@"D:77"], "late answer, only another apple id is left: nobody gets it"); g_regs = @[im];
+    q = ask(@"mailto:x@y.z", nil); AIFIDSFound(q, @{@"status": @"x", @"identities": @[@{}]}); OK(!notes(@"good")[@"D:77"], "odd status: doesn't count");
+    look(@"mailto:x@y.z", 1); OK(notes(@"good")[@"D:77"], "asked after that: counts");
+    look(@"mailto:n@y.z", 0); look(@"mailto:n@y.z", 0); OK(notes(@"good")[@"D:77"], "two people without imessage: still good");
+    look(@"mailto:x@y.z", 1); look(@"mailto:n@y.z", 0); look(@"mailto:n@y.z", 0); OK(notes(@"good")[@"D:77"], "somebody in between: counts from the start");
+    look(@"mailto:n@y.z", 0); OK(!notes(@"good")[@"D:77"], "nobody three times in a row: not good any more");
+    q = [FTiMessageIDQuery new]; q.URI = @"mailto:x@y.z"; q = [q copy]; AIFIDSFound(q, @{@"status": @0, @"identities": @[@{}]}); OK(notes(@"good")[@"D:77"], "iOS copies the lookup: still known");
+    forget(@"D:77"); q.URI = @"mailto:x@y.z"; AIFIDSFound(q, @{@"identities": @[@{}]}); OK(!notes(@"good")[@"D:77"], "answer without a status: doesn't count");
+    hull = reg(0, @"D:77", @"a@b.c", D("new"), 7); hull.bindings = @[@{@"uri": @"sentinel"}]; g_regs = @[im, hull];
+    OK(stopped(cen, send, hull), "facetime with only the placeholder is a new sign-in: stops");
+    hull = reg(1, @"D:77", @"a@b.c", D("new"), 8); hull.bindings = @[@{@"uri": @"sentinel"}]; ft = reg(0, @"D:77", @"a@b.c", D("new"), 8); g_regs = @[hull, ft]; OK(!others((id)ft).count, "imessage with only the placeholder isn't sent along");
+    forget(@"D:77"); forget(@"D:78"); g_regs = @[];
 }
 
 int main(void) { @autoreleasepool {
@@ -602,6 +672,7 @@ int main(void) { @autoreleasepool {
     testSwitch();
     testCalls();
     testLookups();
+    testProven();
     [[NSFileManager defaultManager] removeItemAtPath:g_file error:NULL];
     printf("%d/%d ids7\n", checks - fails, checks);
     return fails != 0;

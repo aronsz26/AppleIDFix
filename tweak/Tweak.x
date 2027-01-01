@@ -581,6 +581,7 @@ static NSString *aifNumbersOnly(id info) {
     id i = [d isKindOfClass:[NSDictionary class]] ? d[@"identities"] : nil;
     AIFLog(@"ids: lookup answer status %@, %lu identities", [d isKindOfClass:[NSDictionary class]] ? d[@"status"] : nil,
         (unsigned long)([i isKindOfClass:[NSArray class]] ? [i count] : 0));
+    AIFIDSFound(self, d);
     %orig;
 }
 %end
@@ -2085,6 +2086,7 @@ static void sbAsk(CFNotificationCenterRef c, void *o, CFStringRef n, const void 
 static void prefsChanged(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef ui) {
     AIFLoadPrefs();
     if (g_idsIn) dispatch_async(dispatch_get_main_queue(), ^{
+        if (active(@"ids")) AIFInstallIDSGuard(![g_prefsBool(@"idsNoPause", @NO) boolValue]);  // was off when imagent started
         AIFInstallIDS7(active(@"ids") && [g_prefsBool(@"idsModern", @NO) boolValue]);
         aifCheckFaceTime();
     });

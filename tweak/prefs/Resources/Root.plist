@@ -194,7 +194,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>iMessage and FaceTime with the same Apple ID. Sign in to iMessage first, then to FaceTime. Off: iMessage signs in as before and FaceTime can't be turned on. What is already signed in stays signed in.</string>
+			<string>iMessage and FaceTime with the same Apple ID. Sign in to iMessage first and send somebody a message, then sign in to FaceTime. Off: iMessage signs in as before and FaceTime can't be turned on. What is already signed in stays signed in.</string>
 			<key>id</key>
 			<string>faceTimeGroup</string>
 			<key>label</key>

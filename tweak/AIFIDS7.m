@@ -54,6 +54,7 @@ extern void MSHookMessageEx(Class c, SEL s, IMP n, IMP *o);
 - (id)registration;
 - (NSString *)callerURI;  // the address facetime calls from
 - (NSData *)IDCertificate;
+- (NSString *)uri;  // FTiMessageIDQuery, really lower case
 - (NSData *)publicMessageProtectionData;
 - (NSArray *)_URIsFromIDs;
 - (void)_notifyRegistrationFailure:(id)reg error:(int)e info:(id)i;
@@ -168,6 +169,7 @@ void AIFIDS7Headers(NSMutableDictionary *h, NSDictionary *from, NSString *user, 
 @property (nonatomic, copy) NSString *profile, *user;
 @property (nonatomic, strong) NSData *cert;
 @property (nonatomic, strong) NSArray *uris;
+@property (nonatomic, strong) NSDate *was;  // registered when
 @end
 @implementation AIFPeer
 @end
@@ -248,6 +250,7 @@ static void answered(AIFReg *r, int code) {
     if (![r.profileID hasPrefix:@"D:"]) return;
     if (!code) note(@"no", noKey(r.profileID, r.serviceType), nil);
     else if (AIFIDSPause(code) > 0) note(@"no", noKey(r.profileID, r.serviceType), @[@(code), @((double)time(NULL))]);
+    if (code == 5092) note(@"good", r.profileID, nil);
 }
 // iOS repeats 5090 three times within seconds, and the sign-in page tries again by itself
 static void tellWait(AIFReg *r, int code, int min) {
@@ -268,7 +271,9 @@ void AIFIDSAnswered(id msg, int code) {
 }
 
 // registered and in use, a refresh. those are never stopped here, that would sign somebody out
-static BOOL inUse(AIFReg *me) { return me.bindings.count && me.registrationStatus >= 7; }
+// only with a real address: a new sign-in can have iOS' placeholder in there
+static NSArray *boundURIs(AIFReg *r);
+static BOOL inUse(AIFReg *me) { return me.registrationStatus >= 7 && boundURIs(me).count; }
 
 static int waiting(AIFReg *me, int *minutes) {
     if (!g_pause || ![me respondsToSelector:@selector(profileID)] || ![me.profileID hasPrefix:@"D:"] || inUse(me)) return 0;
@@ -314,9 +319,10 @@ static NSArray *others(AIFReg *me);
 static NSArray *boundURIs(AIFReg *r);
 static AIFPeer *peer(AIFReg *r) {
     AIFPeer *p = [AIFPeer new];
-    p.reg = r; p.profile = r.profileID; p.user = userOf(r); p.cert = r.cert; p.uris = boundURIs(r);
+    p.reg = r; p.profile = r.profileID; p.user = userOf(r); p.cert = r.cert; p.uris = boundURIs(r); p.was = r.registrationDate;
     return p;
 }
+static char g_asker, g_asked;  // on a lookup: which address asks, and the registration it asked with
 static char g_along;  // on a registration: when the other service's request took it along
 
 // switched off again with something signed in the new way: that one stays there until it's signed out. its certificate is no
@@ -372,7 +378,7 @@ static NSArray *others(AIFReg *me) {
     for (AIFReg *r in registrations()) {
         if (r == me || r.serviceType == me.serviceType || !AIFIDS7Service(r.serviceType) || ![r.profileID hasPrefix:@"D:"]) continue;
         // 7 with addresses: registered, and a refresh is waiting in the same queue (both are due at the same time)
-        if ((r.registrationStatus != 8 && r.registrationStatus != 7) || !r.bindings.count) continue;
+        if ((r.registrationStatus != 8 && r.registrationStatus != 7) || !boundURIs(r).count) continue;
         if (![r.profileID isEqual:me.profileID] && (!r.cert || AIFIDS7OldCert(r.cert))) {
             AIFLog(@"ids7: %@ has another apple id and an old certificate, not listed", AIFIDS7Service(r.serviceType));
             continue;
@@ -515,7 +521,8 @@ static void peerRefused(AIFPeer *x, int st) {
         NSDate *n = r.registrationDate;
         return [r.profileID isEqual:x.profile] && (r.registrationStatus == 8 || r.registrationStatus == 7) && (n == d || [n isEqual:d]);
     };
-    NSDate *was = r.registrationDate;
+    NSDate *was = x.was;  // from before the request: registered again since then, and this no is old
+    if (!same(was)) return;
     if (st == 5034 && [r authenticationToken]) {  // new certificate, as iOS 7 does. without the token iOS 6 would ask for the password
         [r setCert:nil];
         [r saveToKeychain];
@@ -601,6 +608,7 @@ static void coming(AIFReg *me) {
         if (!g_coming) g_coming = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:0];
         [g_coming setObject:@((double)time(NULL)) forKey:me];
     }
+    if (!inUse(me)) note(@"good", me.profileID, nil);  // a new sign-in has to show again that it works
 }
 static BOOL isComing(NSString *profile) {
     @synchronized([AIFPlan class]) {
@@ -662,9 +670,73 @@ static void dropStale(AIFReg *me) {
     AIFLog(@"ids7: %@ has an old certificate from before, not using it", AIFIDS7Service(me.serviceType));
     [me setCert:nil];
 }
+// apple looks at an apple id for a while before it blocks it: first imessage finds nobody any more, then the next registration
+// gets a 5092 (reports 33T62X -> KKJKU6, two ids of our own). facetime next to imessage is such a registration, and a no takes
+// imessage along (FLGGE2). so imessage has to have found somebody with this apple id first, else nothing goes out
+static NSString *bare(NSString *u) {  // "mailto:a@b.c", "e:a@b.c" -> a@b.c
+    NSRange c = [u rangeOfString:@":"];
+    return [(c.location == NSNotFound ? u : [u substringFromIndex:c.location + 1]) lowercaseString];
+}
+static BOOL has(AIFReg *r, NSString *u) {
+    for (NSString *x in boundURIs(r)) if ([bare(x) isEqual:bare(u)]) return YES;
+    return NO;
+}
+// which registration a lookup comes from. nil: more than one in there and no idea which, or none
+static AIFReg *asking(NSString *from) {
+    AIFReg *im = nil;
+    for (AIFReg *r in registrations()) {
+        if (r.serviceType != 1 || !inUse(r) || (from && !has(r, from))) continue;
+        if (im) return nil;
+        im = r;
+    }
+    return [im.profileID hasPrefix:@"D:"] ? im : nil;
+}
+static void found(NSString *who, NSArray *asked, BOOL any) {  // asked: apple id, when it registered
+    static NSMutableDictionary *none;  // nobody found, how often in a row
+    AIFReg *im = nil;
+    for (AIFReg *r in registrations()) {
+        if (r.serviceType != 1 || !inUse(r)) continue;
+        if (has(r, who)) return;  // ourselves, says nothing
+        if ([r.profileID isEqual:asked[0]]) im = r;
+    }
+    if (!im || ![asked[1] isEqual:im.registrationDate ?: [NSNull null]]) return;  // signed out or registered again since then
+    if (!none) none = [NSMutableDictionary new];
+    none[im.profileID] = any ? @0 : @(num(none[im.profileID]) + 1);
+    if (!any) {  // one person without imessage says nothing, three in a row look like the start of a block
+        if (num(none[im.profileID]) >= 3) note(@"good", im.profileID, nil);
+        return;
+    }
+    double was = num(notes(@"good")[im.profileID]), now = time(NULL);
+    if (now - was > 600 || now < was) note(@"good", im.profileID, @(now));
+}
+void AIFIDSFound(id query, NSDictionary *d) {
+    NSString *who = [query respondsToSelector:@selector(uri)] ? [query uri] : nil;
+    NSArray *asked = objc_getAssociatedObject(query, &g_asked);  // only with our hooks in, i.e. facetime is switched on
+    id st = [d isKindOfClass:[NSDictionary class]] ? d[@"status"] : nil, i = st ? d[@"identities"] : nil;
+    if (!asked || !([st isKindOfClass:[NSNumber class]] || [st isEqual:@"0"]) || [st intValue] || ![who isKindOfClass:[NSString class]] || !who.length) return;
+    BOOL any = [i isKindOfClass:[NSArray class]] && [i count];
+    who = [who copy];
+    if ([NSThread isMainThread]) found(who, asked, any); else dispatch_async(dispatch_get_main_queue(), ^{ found(who, asked, any); });
+}
+static BOOL unproven(AIFReg *me) {
+    if (!g_on || ![me respondsToSelector:@selector(profileID)] || ![me.profileID hasPrefix:@"D:"] || me.serviceType != 0 || inUse(me)) return NO;
+    BOOL im = isComing(me.profileID);  // imessage signs in right now, facetime has to wait for it
+    for (AIFReg *r in registrations())
+        if (r != me && r.serviceType == 1 && inUse(r) && [r.profileID isEqual:me.profileID]) im = YES;
+    if (!im) return NO;
+    id n = notes(@"good")[me.profileID];
+    double good = [n isKindOfClass:[NSNumber class]] ? [n doubleValue] : 0, ago = time(NULL) - good;
+    return !good || ago < 0 || ago > 86400;
+}
+static void askFirst(id who, AIFReg *me) {
+    AIFLog(@"ids7: FaceTime not registered, imessage hasn't found anybody with this apple id yet");
+    AIFTell(@"FaceTime", @"Send an iMessage to someone first and check that it arrives. Then sign in to FaceTime again.");
+    [who _notifyRegistrationFailure:me error:31 info:nil];
+}
 static BOOL (*o_regInfo)(id, SEL, id);
 static BOOL h_regInfo(id self, SEL _cmd, id reg) {
     if (paused(self, reg)) return NO;
+    if (unproven(reg)) { askFirst(self, reg); return NO; }
     dropStale(reg);
     if (clash(reg)) { refuse(self, reg); return NO; }
     coming(reg);
@@ -676,6 +748,7 @@ static BOOL (*o_sendReg)(id, SEL, id);
 static BOOL h_sendReg(id self, SEL _cmd, id reg) {
     // on NO the refresh timer tries registerInfo: right away. it's dealt with, so YES
     if (clash(reg)) { refuse(self, reg); return YES; }
+    if (unproven(reg)) { askFirst(self, reg); return YES; }
     if (upgrade(reg)) return NO;  // here NO is right: registerInfo: gets the certificate first
     return o_sendReg(self, _cmd, reg);
 }
@@ -684,6 +757,7 @@ static void (*o_sendNow)(id, SEL, id);
 static void h_sendNow(id self, SEL _cmd, id reg) {
     // the last look, when it's this one's turn: both may have been waiting here when they signed in at the same time
     if (clash(reg)) { refuse(self, reg); return; }
+    if (unproven(reg)) { askFirst(self, reg); return; }
     if (!alreadyDone(reg)) { o_sendNow(self, _cmd, reg); return; }
     AIFLog(@"ids7: %@ was registered along a moment ago, not sent again", AIFIDS7Service([reg serviceType]));
     objc_setAssociatedObject(reg, &g_along, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -693,6 +767,9 @@ static void h_sendNow(id self, SEL _cmd, id reg) {
 
 void AIFInstallIDSGuard(BOOL pause) {
     g_pause = pause;
+    static BOOL done;
+    if (done) return;
+    done = YES;
     Class ctl = NSClassFromString(@"IMDAppleRegistrationController"), cen = NSClassFromString(@"IMDAppleIDSRegistrationCenter");
     SEL info = @selector(registerInfo:), send = @selector(sendRegistration:), fail = @selector(_notifyRegistrationFailure:error:info:);
     if (![ctl instancesRespondToSelector:info] || ![ctl instancesRespondToSelector:fail] || ![cen instancesRespondToSelector:send] ||
@@ -712,7 +789,6 @@ void AIFInstallIDSGuard(BOOL pause) {
 // address, now one for the whole apple id, so apple also wants to know which address asks. iOS 7 has a header for that,
 // without it: 5003, nobody is found and nothing gets sent or read (3GS, 1.1.2027)
 static NSString *g_from;  // imagent asks on its main queue, and makes the messages right there
-static char g_asker;
 static void (*o_query)(id, SEL, id, id, id, BOOL, id);
 static void h_query(id self, SEL _cmd, id uris, id identity, id from, BOOL sending, id done) {
     NSString *was = g_from;
@@ -725,6 +801,8 @@ static void hookManager(void);
 static void h_setURI(id self, SEL _cmd, id uri) {
     hookManager();
     o_setURI(self, _cmd, uri);
+    AIFReg *me = asking(g_from);
+    if (me) objc_setAssociatedObject(self, &g_asked, @[me.profileID, me.registrationDate ?: (id)[NSNull null]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (g_from) objc_setAssociatedObject(self, &g_asker, g_from, OBJC_ASSOCIATION_COPY_NONATOMIC);
 }
 static void *(*o_queryCopy)(id, SEL, NSZone *);
@@ -732,6 +810,7 @@ static id h_queryCopy(id self, SEL _cmd, NSZone *z) __attribute__((ns_returns_re
 static id h_queryCopy(id self, SEL _cmd, NSZone *z) {
     id c = (__bridge_transfer id)o_queryCopy(self, _cmd, z);
     objc_setAssociatedObject(c, &g_asker, objc_getAssociatedObject(self, &g_asker), OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(c, &g_asked, objc_getAssociatedObject(self, &g_asked), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return c;
 }
 // the address as apple has it in the registration. nil: not registered the new way, nothing to add

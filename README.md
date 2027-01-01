@@ -29,8 +29,9 @@ Apple's activation service isn't reported down.
 
 ### FaceTime (beta)
 iMessage and FaceTime with the same Apple ID, off by default. Both are registered in one request, like iOS 7 does, and
-the call setup is fixed so current iPhones can connect. Turn it on in Settings › AppleIDFix Classic › FaceTime, then
-sign in to FaceTime with the Apple ID you use for iMessage. While the switch is off, FaceTime stays off, because the old
+the call setup is fixed so current iPhones can connect. Turn it on in Settings › AppleIDFix Classic › FaceTime, send
+an iMessage to someone, then sign in to FaceTime with the same Apple ID. FaceTime only signs in when iMessage found somebody
+with that Apple ID in the last 24 hours, because a blocked Apple ID would lose iMessage there. While the switch is off, FaceTime stays off, because the old
 way can stop iMessage for the same Apple ID.
 
 Apple can block an Apple ID for iMessage, and the blocked ones we know of never came back. Use one you've had for a

@@ -5,6 +5,7 @@ void AIFInstallIDS7(BOOL on);  // at the start and again when the switch changes
 // stops one apple id for both services on the old way, and (pause) an apple id that apple just refused
 void AIFInstallIDSGuard(BOOL pause);
 void AIFIDSAnswered(id msg, int code);  // every answer to a registration, both ways
+void AIFIDSFound(id query, NSDictionary *d);  // every answer to "does this person have imessage"
 double AIFIDSPause(int code);
 NSString *AIFIDS7FixUser(NSString *u);
 NSString *AIFIDS7Service(int type);
